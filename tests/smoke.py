@@ -113,7 +113,9 @@ for _ in range(1200):
         break
     time.sleep(0.05)
 control(job, "cancel")
-time.sleep(4)
+asked = time.time()
+wait(job, "cancelled", "completed", "error")
+print(f"     cancelled after {time.time() - asked:.1f} s")
 check("cancel removes the partial file", state(job)["status"] == "cancelled"
       and not any(n.startswith(BIG_NAME) for n in os.listdir(folder)), state(job))
 sys.exit(1 if failed else 0)

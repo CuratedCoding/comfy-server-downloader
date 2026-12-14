@@ -3,8 +3,8 @@
 Unlike the Comfy Desktop app, when you run Comfy Server and use ComfyUI in a web browser, models download to your local
 computer and not to the server where they run.
 
-Curated's Comfy Server Downloader is a ComfyUI extension that solves this problem by automatically downloading models to your server's model
-folder.
+Curated's Comfy Server Downloader is a ComfyUI extension that solves this problem by automatically downloading models to
+your server's model folder.
 
 > [!WARNING]
 > I curated and tested this extension. Claude Code wrote it. It works on my system, but please review it yourself before

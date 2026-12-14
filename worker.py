@@ -2,6 +2,7 @@
 
 Input : first line on stdin = JSON settings (includes the token, so it never shows in a process list).
         A later line "pause", or stdin closing, stops the download and keeps the partial file.
+        "cancel" stops it and throws the partial file away.
 Output: JSON lines on stdout.
 Files : <name>.dlpart (data) and <name>.dlpart.json (how far each piece got).
 """
@@ -483,10 +484,10 @@ async def main():
     loop = asyncio.get_running_loop()
     job = Download(json.loads(sys.stdin.buffer.readline()), emit)
     work = asyncio.create_task(job.run())
-    asked = asyncio.Event()
+    asked, said = asyncio.Event(), []
 
     def listen():  # a thread, because Windows cannot wait for this input any other way
-        sys.stdin.buffer.readline()  # "pause", or nothing when ComfyUI goes away
+        said.append(sys.stdin.buffer.readline().strip())  # empty when ComfyUI goes away
         loop.call_soon_threadsafe(asked.set)
 
     threading.Thread(target=listen, daemon=True).start()
@@ -495,6 +496,7 @@ async def main():
     keep, end = True, {"outcome": "paused"}
     if not work.done():
         work.cancel()
+        keep = said != [b"cancel"]
     try:
         await work
         end = {"outcome": "completed"}

@@ -178,8 +178,8 @@ class Manager:
             job["proc"] = proc
             cfg = {k: job[k] for k in ("id", "url", "filename", "directory", "final")}
             proc.stdin.write((json.dumps({**cfg, "token": token()}) + "\n").encode())
-            if job["want"]:
-                proc.stdin.write(b"pause\n")
+            if job["want"]:  # asked while this process was starting
+                proc.stdin.write(b"cancel\n" if job["want"] == "cancel" else b"pause\n")
             await proc.stdin.drain()
             async for line in proc.stdout:
                 msg = json.loads(line)
@@ -215,7 +215,7 @@ class Manager:
         proc = job["proc"]
         if proc and proc.returncode is None:
             try:
-                proc.stdin.write(b"pause\n")
+                proc.stdin.write(b"cancel\n" if want == "cancel" else b"pause\n")
             except (ConnectionError, RuntimeError):
                 pass
 
