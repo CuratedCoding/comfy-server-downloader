@@ -92,6 +92,14 @@ class Retry(Exception):
         self.wait = wait
 
 
+class OnlyWhole(Exception):
+    """The site still has the same file, but no longer sends parts of it."""
+
+    def __init__(self, where):
+        super().__init__("The site no longer sends parts of this file.")
+        self.where = where
+
+
 def _split(url):
     try:
         u = urlsplit(url)
@@ -318,7 +326,7 @@ class Download:
         self.pieces, self.fd, self.where, self.stamp = [], None, None, 0
         self.relocating = asyncio.Lock()
         self.reporting = asyncio.Event()  # set = stop reporting
-        self.finished = False
+        self.finished = self.stopping = False
 
     def received(self):
         return sum(p["done"] for p in self.pieces)
@@ -364,7 +372,10 @@ class Download:
             if (new["total"] != self.where["total"] or (self.where["sha"] and new["sha"] != self.where["sha"])
                     or self.changed(new["etag"])):
                 raise Stop(CHANGED, keep=False)
-            self.where = {**new, "sha": self.where["sha"], "ranges": self.where["ranges"]}
+            new = {**new, "sha": self.where["sha"], "ranges": self.where["ranges"] and new["ranges"]}
+            if self.where["ranges"] and not new["ranges"]:
+                raise OnlyWhole(new)
+            self.where = new
             self.stamp += 1
 
     async def fetch_piece(self, session, p):
@@ -377,6 +388,8 @@ class Download:
                 if r.status in (301, 302, 303, 307, 308, 401, 403, 404, 410):
                     await self.relocate(session, seen)
                     raise Retry(f"The download link expired (HTTP {r.status}).")
+                if r.status == 200:  # the whole file instead of a part: ask whether parts are still possible
+                    await self.relocate(session, seen)
                 if r.status != 206 or r.headers.get("content-range") != f"bytes {first}-{last}/{self.where['total']}":
                     raise Retry("The site sent the wrong part of the file.")
                 if self.changed(r.headers.get("etag")):  # also when the mark is missing
@@ -406,7 +419,12 @@ class Download:
             view, off = memoryview(data), 0
             while off < len(data):
                 off += write_at(self.fd, view[off:], at + off)
-        await asyncio.to_thread(write)
+        writing = asyncio.create_task(asyncio.to_thread(write))
+        try:
+            await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            await asyncio.wait({writing})  # a late write must never end up in a file that is started over
+            raise
         p["done"] += len(data)
 
     async def run_piece(self, session, p):
@@ -461,18 +479,32 @@ class Download:
                     if attempt == MAX_TRIES - 1:
                         raise Stop(f"Could not reach the site: {e or 'no answer'}")
                     await asyncio.sleep(getattr(e, "wait", None) or 2 ** attempt)
-            self.open_partial()
-            reporter = asyncio.create_task(self.report())
-            try:
-                async with asyncio.TaskGroup() as group:
-                    for p in self.pieces:
-                        group.create_task(self.run_piece(session, p))
-            except BaseExceptionGroup as many:
-                raise many.exceptions[0] from None
-            finally:
-                self.reporting.set()  # let it end by itself, so no late save follows the final one
-                await asyncio.gather(reporter, return_exceptions=True)
+            whole = await self.fetch_all(session)
+            if whole:  # at most once: after this, parts are never asked for again
+                os.close(self.fd)
+                self.fd, self.where = None, whole
+                await self.fetch_all(session)
         await asyncio.to_thread(self.finish)
+
+    async def fetch_all(self, session):
+        """Fetch every piece. Returns the new place when the file has to be fetched again in one go."""
+        self.open_partial()
+        self.reporting.clear()
+        reporter = asyncio.create_task(self.report())
+        try:
+            async with asyncio.TaskGroup() as group:
+                for p in self.pieces:
+                    group.create_task(self.run_piece(session, p))
+        except BaseExceptionGroup as many:
+            if self.stopping:  # a pause or cancel came in at the same moment
+                raise asyncio.CancelledError from None
+            for e in many.exceptions:
+                if not isinstance(e, OnlyWhole):
+                    raise e from None
+            return many.exceptions[0].where
+        finally:
+            self.reporting.set()  # let it end by itself, so no late save follows the final one
+            await asyncio.gather(reporter, return_exceptions=True)
 
     def finish(self):
         part, total = self.final + PART, self.where["total"]
@@ -526,6 +558,7 @@ async def main():
     await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     keep, end = True, {"outcome": "paused"}
     if not work.done():
+        job.stopping = True
         work.cancel()
         keep = said != [b"cancel"]
     try:

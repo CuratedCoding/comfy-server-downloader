@@ -44,4 +44,4 @@ jobs:
           python custom_nodes/comfy-server-downloader/tests/smoke.py plant models
           python main.py --cpu --port 8188 > log.txt 2>&1 &
           for i in $(seq 90); do curl -sf http://127.0.0.1:8188/system_stats > /dev/null && break; sleep 2; done
-          python custom_nodes/comfy-server-downloader/tests/smoke.py http://127.0.0.1:8188 models || { cat log.txt; exit 1; }
+          python custom_nodes/comfy-server-downloader/tests/smoke.py http://127.0.0.1:8188 models planted || { cat log.txt; exit 1; }

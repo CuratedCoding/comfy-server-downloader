@@ -4,6 +4,7 @@ import importlib
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -48,6 +49,31 @@ class Base(unittest.TestCase):
                                "final": self.final}, lambda **_: None)
         job.where = {"at": URL, "total": 4, "ranges": True, "etag": etag, "sha": sha}
         return job
+
+    async def serve(self, **pages):
+        """A small site on this computer; returns what to clean up afterwards."""
+        app = web.Application()
+        for name, answer in pages.items():
+            app.router.add_get("/" + name, answer)
+        runner = web.AppRunner(app, shutdown_timeout=0)
+        await runner.setup()
+        place = web.TCPSite(runner, "127.0.0.1", 0)
+        await place.start()
+        self.address = f"http://127.0.0.1:{place._server.sockets[0].getsockname()[1]}/x"
+        return runner
+
+    def download(self):
+        return worker.Download({"id": "1", "url": self.address, "filename": "x.safetensors",
+                                "directory": "checkpoints", "final": self.final}, lambda **_: None)
+
+    def swap(self, name, value):
+        patch = mock.patch.object(worker, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def allow_local(self):
+        for name, value in (("PublicResolver", ThreadedResolver), ("SPLIT_FROM", worker.MIB), ("RESERVE", 0)):
+            self.swap(name, value)
 
     def interrupted(self):
         """What is left when the server stops while a finished file gets its real name."""
@@ -136,24 +162,7 @@ class NoIdentity(Base):
                 request.transport.close()
             return answer
 
-        app = web.Application()
-        app.router.add_get("/x", file)
-        runner = web.AppRunner(app, shutdown_timeout=0)
-        await runner.setup()
-        place = web.TCPSite(runner, "127.0.0.1", 0)
-        await place.start()
-        self.address = f"http://127.0.0.1:{place._server.sockets[0].getsockname()[1]}/x"
-        return runner
-
-    def download(self):
-        return worker.Download({"id": "1", "url": self.address, "filename": "x.safetensors",
-                                "directory": "checkpoints", "final": self.final}, lambda **_: None)
-
-    def allow_local(self):
-        for name, value in (("PublicResolver", ThreadedResolver), ("SPLIT_FROM", worker.MIB), ("RESERVE", 0)):
-            patch = mock.patch.object(worker, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
+        return await self.serve(x=file)
 
     def finished_from_scratch(self):
         self.assertEqual(self.asked, [None, None])  # two whole transfers, never a part of one
@@ -201,6 +210,113 @@ class NoIdentity(Base):
         with mock.patch.object(worker, "locate", locate):
             asyncio.run(job.relocate(None, 0))
         self.assertFalse(job.where["ranges"])
+
+
+class OnlyWhole(Base):
+    """A site that first sends parts of a file and later only the whole file. The parts hold other bytes
+    here, so anything left of them shows up in the finished file."""
+
+    SIZE = 24 * worker.MIB
+
+    def setUp(self):
+        super().setUp()
+        self.allow_local()
+        self.swap("hop_allowed", lambda url: True)
+        self.whole, self.asked, self.order = False, [], []
+
+    async def site(self, expires=True):
+        mark = {"ETag": '"same"'}
+
+        async def link(request):
+            return web.Response(status=302, headers={"Location": "/whole" if self.whole else "/parts"})
+
+        async def parts(request):
+            a, b = map(int, request.headers["Range"][6:].split("-"))
+            head = {"Content-Range": f"bytes {a}-{b}/{self.SIZE}", **mark}
+            if b == 0:
+                return web.Response(status=206, body=b"1", headers=head)
+            if self.whole:
+                return web.Response(status=403) if expires else await whole(request)
+            answer = web.StreamResponse(status=206, headers={"Content-Length": str(b - a + 1), **head})
+            await answer.prepare(request)
+            await answer.write(b"1" * ((b - a + 1) * 2 // 3))
+            await asyncio.sleep(0.3)
+            self.whole = True
+            if request.transport:
+                request.transport.close()
+            return answer
+
+        async def whole(request):
+            self.asked.append(request.headers.get("Range"))
+            return web.Response(body=b"2" * self.SIZE, headers=mark)
+        return await self.serve(x=link, parts=parts, whole=whole)
+
+    def finishes(self, pieces, order=None, **kind):
+        if pieces == 1:
+            self.swap("SPLIT_FROM", self.SIZE + 1)
+
+        async def go():
+            runner = await self.site(**kind)
+            job, really = self.download(), worker.plan
+
+            def plan(*args):
+                self.order.append(f"{len(really(*args))} pieces")
+                return really(*args)
+            with mock.patch.object(worker, "plan", plan):
+                await job.run()
+            await runner.cleanup()
+        asyncio.run(go())
+        self.assertEqual(self.order, order or [f"{pieces} pieces", "1 pieces"])
+        self.assertEqual(self.asked.count(None), 1)  # one whole transfer
+        with open(self.final, "rb") as f:
+            self.assertTrue(f.read() == b"2" * self.SIZE, "the file is mixed")
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+
+    def test_new_link_one_piece(self):
+        self.finishes(1)
+
+    def test_new_link_eight_pieces(self):
+        self.finishes(8)
+
+    def test_same_link_stops_sending_parts(self):
+        self.finishes(8, expires=False)
+
+    def test_late_writes_do_not_reach_the_new_file(self):
+        write = worker.write_at
+
+        def slow(fd, data, at):
+            late = data[0] == ord("1") and at == self.SIZE // 8  # the second piece is still being written
+            if late:
+                time.sleep(2.5)  # while the first one finds out that the file has to start over
+            count = write(fd, data, at)
+            if late:
+                self.order.append("late write")
+            return count
+        self.swap("write_at", slow)
+        self.finishes(8, ["8 pieces", "late write", "1 pieces"])
+
+    def test_pause_at_that_moment_still_pauses(self):
+        async def go():
+            runner = await self.site()
+            job = self.download()
+            relocate = job.relocate
+
+            async def pause_then(*args):
+                try:
+                    await relocate(*args)
+                except worker.OnlyWhole:
+                    job.stopping = True  # as main() does
+                    work.cancel()
+                    raise
+            job.relocate = pause_then
+            work = asyncio.create_task(job.run())
+            with self.assertRaises(asyncio.CancelledError):
+                await work
+            job.close(keep=True)
+            await runner.cleanup()
+        asyncio.run(go())
+        self.assertNotIn(None, self.asked)
+        self.assertGreater(sum(p["done"] for p in worker.read_meta(self.final)["pieces"]), 0)
 
 
 class Interrupted(Base):

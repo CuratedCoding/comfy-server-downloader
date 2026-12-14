@@ -1,5 +1,7 @@
 """Checks a running ComfyUI that has this extension: python tests/smoke.py http://127.0.0.1:8188 <models folder>
-Downloads a 67 MB and a 1.26 GB model. Uses only Python's standard library."""
+Downloads a 67 MB and a 1.26 GB model. Uses only Python's standard library.
+To also check an interrupted download: run "smoke.py plant <models folder>" before ComfyUI starts,
+then add the word planted to the command above."""
 import hashlib
 import json
 import os
@@ -8,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 
-BASE, MODELS = sys.argv[1].rstrip("/"), sys.argv[2]
+BASE, MODELS, PLANTED = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3:] == ["planted"]
 LEFT = os.path.join(MODELS, "vae", "interrupted.safetensors")
 if BASE == "plant":  # before ComfyUI starts: what an interruption at the last moment leaves behind
     os.makedirs(os.path.dirname(LEFT), exist_ok=True)
@@ -56,11 +58,12 @@ def wait(job, *until):
 
 page = call("/")[1]
 check("the page loads the extension before its own scripts", 0 <= page.find("server_downloads/bridge.js") <= page.find("<script") + 40)
-if os.path.exists(LEFT + ".dlpart"):
+if PLANTED:  # never decided by looking for the file: losing it is one of the things to catch
     jobs = json.loads(call("/server_downloads/jobs")[1])["jobs"]
     check("an interrupted download is back as paused", [(j["id"], j["status"]) for j in jobs] == [("planted", "paused")], jobs)
     check("ComfyUI does not list its empty file", "interrupted.safetensors" not in json.loads(call("/models/vae")[1]))
-    check("its partial file is kept", os.path.getsize(LEFT + ".dlpart") == 4 and os.path.exists(LEFT + ".dlpart.json"))
+    check("its partial file is kept", os.path.isfile(LEFT + ".dlpart") and os.path.getsize(LEFT + ".dlpart") == 4
+          and os.path.isfile(LEFT + ".dlpart.json"))
     call("/server_downloads/control", {"ref": "planted", "action": "cancel"})
 check("other sites are refused", "error" in start("https://example.com/a.safetensors", "a.safetensors", "vae"))
 check("folders outside the models folder are refused", "error" in start(URL, "../../a.safetensors", "vae"))
