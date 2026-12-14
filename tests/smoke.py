@@ -86,17 +86,21 @@ for _ in range(1200):
         break
     time.sleep(0.05)
 paused, asked = control(job, "pause"), time.time()
-first = state(job)
-for _ in range(30):  # what was already received is still written to disk, which can take a few seconds
-    time.sleep(3)
-    last, first = first, state(job)
-    if first["received"] == last["received"]:
+for _ in range(300):  # settled = the progress file on disk and the page agree
+    first = state(job)
+    try:
+        with open(path + ".dlpart.json", encoding="utf-8") as f:
+            saved = sum(p["done"] for p in json.load(f)["pieces"])
+    except OSError:
+        saved = None
+    if first["received"] == saved:
         break
+    time.sleep(0.2)
 settled = time.time() - asked
 time.sleep(5)
 check("a big download pauses part-way", paused and first["status"] == "paused" and 0 < first["received"] < first["total"]
-      and state(job)["received"] == first["received"], state(job))
-print("     paused at", first["received"], "of", first["total"], f"after at most {settled:.0f} s")
+      and state(job)["received"] == first["received"] == saved, state(job))
+print("     paused at", first["received"], "of", first["total"], f"settled after {settled:.1f} s")
 control(job, "resume")
 done = wait(job, "completed", "error")
 check("it resumes and finishes", done["status"] == "completed", done)
