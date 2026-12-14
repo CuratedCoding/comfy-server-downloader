@@ -197,7 +197,12 @@
     poll()
   }
   const size = (n) => (n >= 2 ** 30 ? (n / 2 ** 30).toFixed(2) + ' GB' : (n / 2 ** 20).toFixed(1) + ' MB') // same counting as the page
-  const left = (s) => (s < 60 ? `${Math.ceil(s)} s` : s < 3600 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`)
+  function left(seconds) { // round first, so it never says "1 min 60 s"
+    const s = Math.ceil(seconds)
+    const min = Math.round(s / 60)
+    if (s < 60) return `${s} s`
+    return s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(min / 60)} h ${min % 60} min`
+  }
   function el(tag, style, text) {
     const e = document.createElement(tag)
     if (style) e.style.cssText = style

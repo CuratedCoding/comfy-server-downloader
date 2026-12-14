@@ -44,9 +44,9 @@ class Base(unittest.TestCase):
     def paths(self, **kinds):
         folder_paths.folder_names_and_paths = {k: ([self.at(*p.split("/")) for p in v], set()) for k, v in kinds.items()}
 
-    def job(self, etag='"v1"', sha=None):
+    def job(self, etag='"v1"', sha=None, **more):
         job = worker.Download({"id": "1", "url": URL, "filename": "x.safetensors", "directory": "checkpoints",
-                               "final": self.final}, lambda **_: None)
+                               "final": self.final, **more}, lambda **_: None)
         job.where = {"at": URL, "total": 4, "ranges": True, "etag": etag, "sha": sha}
         return job
 
@@ -62,9 +62,9 @@ class Base(unittest.TestCase):
         self.address = f"http://127.0.0.1:{place._server.sockets[0].getsockname()[1]}/x"
         return runner
 
-    def download(self):
+    def download(self, emit=lambda **_: None):
         return worker.Download({"id": "1", "url": self.address, "filename": "x.safetensors",
-                                "directory": "checkpoints", "final": self.final}, lambda **_: None)
+                                "directory": "checkpoints", "final": self.final}, emit)
 
     def swap(self, name, value):
         patch = mock.patch.object(worker, name, value)
@@ -117,6 +117,7 @@ class ChangedFile(Base):
     def refuses_piece(self, mark):
         class Answer:
             status, headers = 206, {"content-range": "bytes 0-3/4", **mark}
+            content_length, content_type = 4, "application/octet-stream"
 
             async def __aenter__(self):
                 return self
@@ -231,6 +232,8 @@ class OnlyWhole(Base):
             return web.Response(status=302, headers={"Location": "/whole" if self.whole else "/parts"})
 
         async def parts(request):
+            if "Range" not in request.headers:
+                return await whole(request)
             a, b = map(int, request.headers["Range"][6:].split("-"))
             head = {"Content-Range": f"bytes {a}-{b}/{self.SIZE}", **mark}
             if b == 0:
@@ -398,7 +401,218 @@ class Interrupted(Base):
             self.assertEqual(f.read(), b"data")
 
 
+class Drive(Base):
+    """Problems with the drive itself."""
+
+    def fetch(self, seconds):
+        """Download 1 MB that takes this long; returns how it ended and what the panel was told."""
+        self.allow_local()
+        size, told = worker.MIB, []
+        self.data = os.urandom(size)
+
+        async def file(request):
+            a, b = map(int, request.headers["Range"][6:].split("-"))
+            answer = web.StreamResponse(status=206, headers={
+                "Content-Range": f"bytes {a}-{b}/{size}", "Content-Length": str(b - a + 1), "ETag": '"v1"'})
+            await answer.prepare(request)
+            await answer.write(self.data[a:(a + b + 1) // 2])
+            if b:
+                await asyncio.sleep(seconds)
+            await answer.write(self.data[(a + b + 1) // 2:b + 1])
+            return answer
+
+        async def go():
+            runner = await self.serve(x=file)
+            job = self.download(lambda **message: told.append(message))
+            try:
+                await job.run()
+                return job, None, told
+            except worker.Stop as e:
+                job.close(e.keep)
+                return job, e, told
+            finally:
+                await runner.cleanup()
+        return asyncio.run(go())
+
+    def test_write_error_is_never_forgotten(self):
+        """A drive reports lost data once. After that the same call succeeds, but the data is still gone."""
+        for name, owner, seconds in (("flush", worker, 5.5), ("fsync", worker.os, 0)):
+            real, calls = getattr(owner, name), []
+
+            def once(fd):
+                calls.append(fd)
+                if len(calls) == (1 if name == "flush" else self.before + 1):
+                    raise OSError(5, "Input/output error")
+                return real(fd)
+            self.before = 1  # fsync: the first call is for the progress file
+            with mock.patch.object(owner, name, once):
+                _, stop, _ = self.fetch(seconds)
+            self.assertIsNotNone(stop, name)
+            self.assertIn("Could not write the file", str(stop))
+            self.assertFalse(os.path.exists(self.final))
+            self.assertLess(sum(p["done"] for p in worker.read_meta(self.final)["pieces"]), worker.MIB, name)
+
+    def test_busy_progress_file_does_not_freeze_the_panel(self):
+        real, calls = worker.write_meta, []
+
+        def once(*args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise PermissionError(13, "in use")
+            return real(*args)
+        with mock.patch.object(worker, "write_meta", once):
+            _, stop, told = self.fetch(7)
+        self.assertIsNone(stop)
+        self.assertGreater(len([m for m in told if m["t"] == "progress"]), 12)
+
+    def test_stops_before_the_drive_is_full(self):
+        real = worker.shutil.disk_usage
+        self.allow_local()
+        low = []
+
+        def usage(path):
+            return types.SimpleNamespace(free=100 if low else real(path).free)
+
+        def save(*args):
+            low.append(1)  # the first save is at the start; from then on the drive is nearly full
+            return write(*args)
+        write = worker.write_meta
+        with mock.patch.object(worker.shutil, "disk_usage", usage), mock.patch.object(worker, "write_meta", save):
+            self.allow_local = lambda: self.swap("RESERVE", 1000)
+            _, stop, _ = self.fetch(5.5)
+        self.assertIn("almost full", str(stop))
+        self.assertTrue(stop.keep)
+        self.assertTrue(os.path.exists(self.final + worker.PART))
+
+    def test_space_is_shared_with_the_other_downloads(self):
+        mib = worker.MIB
+        other = os.path.join(self.folder, "other.safetensors")
+        with mock.patch.object(worker.shutil, "disk_usage", lambda _: types.SimpleNamespace(free=worker.RESERVE + 10 * mib)):
+            def fits(size, *others):
+                job = self.job(others=list(others))
+                job.where["total"] = size
+                try:
+                    job.open_partial()
+                    return True
+                except worker.Stop as e:
+                    self.assertIn("Not enough disk space", str(e))
+                    return False
+                finally:
+                    job.close(keep=False)
+            self.assertTrue(fits(6 * mib))
+            self.assertFalse(fits(11 * mib))
+            self.assertFalse(fits(6 * mib, {"final": other, "total": 6 * mib}))
+            with open(other + worker.PART, "wb") as f:  # most of the other one is already there
+                f.write(os.urandom(5 * mib))
+                f.flush()
+                os.fsync(f.fileno())
+            self.assertTrue(fits(6 * mib, {"final": other, "total": 6 * mib}))
+            job = self.job(others=[{"final": other, "total": 6 * mib}])
+            job.open_partial()
+            worker.os.close(job.fd)
+            os.unlink(other + worker.PART)  # cancelled since then, so it no longer counts when this one starts over
+            job.where["total"] = 9 * mib
+            job.open_partial()
+            job.close(keep=False)
+            with open(other + worker.PART, "wb"):
+                pass
+            os.rename(other + worker.PART, other)  # and now it is finished
+            self.assertTrue(fits(6 * mib, {"final": other, "total": 20 * mib}))
+
+    def test_gaps_do_not_count_as_used_space(self):
+        path = self.at("checkpoints", "gaps")
+        with open(path, "wb") as f:
+            if not worker.allow_gaps(f.fileno()):
+                self.skipTest("this drive cannot leave gaps")
+            f.truncate(200 * worker.MIB)
+            f.write(os.urandom(worker.MIB))
+            f.flush()
+            os.fsync(f.fileno())
+        self.assertGreaterEqual(worker.on_disk(path), worker.MIB)
+        self.assertLess(worker.on_disk(path), 50 * worker.MIB)
+        self.assertEqual(worker.on_disk(path + "x"), 0)
+
+    def test_later_downloads_know_about_earlier_ones(self):
+        async def go():
+            m = manager.Manager()
+
+            async def run(_job):
+                return None
+            m.run = run
+            jobs = [m.add(url=URL, filename=n, directory="checkpoints", final=self.at("checkpoints", n), total=5) for n in "abc"]
+            jobs[1]["status"] = "paused"
+            for job in (jobs[0], jobs[2]):
+                m.launch(job)
+            await asyncio.sleep(0)
+            return [[os.path.basename(o["final"]) for o in j["others"]] for j in (jobs[0], jobs[2])], m.public(jobs[2])
+        others, shown = asyncio.run(go())
+        self.assertIn("a", others[1])
+        self.assertNotIn("b", others[1])
+        self.assertNotIn("c", others[1])
+        self.assertNotIn("others", shown)
+
+    def test_name_taken_meanwhile(self):
+        for content in (b"someone's model", b""):  # also a copy that has only just begun
+            self.interrupted()
+            os.unlink(self.final)
+            job = self.job()
+            job.open_partial()
+            with open(self.final, "wb") as f:
+                f.write(content)
+            with self.assertRaises(worker.Stop) as caught:
+                job.finish()
+            job.close(caught.exception.keep)
+            with open(self.final, "rb") as f:
+                self.assertEqual(f.read(), content)
+            self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+            os.unlink(self.final)
+
+
+class Leftovers(Base):
+    """What restarting ComfyUI does with partial files."""
+
+    def test_partial_file_beside_the_real_one_is_removed(self):
+        self.interrupted()
+        with open(self.final, "wb") as f:
+            f.write(b"data")
+        self.assertEqual(manager.Manager().jobs, {})
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+
+    def test_model_in_another_folder_leaves_the_choice_to_you(self):
+        self.paths(checkpoints=["checkpoints", "more"])
+        self.interrupted()
+        os.unlink(self.final)
+        os.makedirs(self.at("more"))
+        with open(self.at("more", "x.safetensors"), "wb") as f:
+            f.write(b"data")
+        self.assertEqual([j["status"] for j in manager.Manager().jobs.values()], ["paused"])
+
+    def test_odd_progress_files_never_stop_the_extension(self):
+        self.interrupted()
+        good = worker.read_meta(self.final)
+        odd = [5, [], {}, {**good, "url": 5}, {**good, "filename": 5}, {**good, "directory": ["x"]}, {**good, "total": "4"}]
+        odd += [{**good, "pieces": p} for p in (None, 5, [], [5], [{}], [{"start": 0, "end": 3}], [{"start": 0, "end": 3, "done": 9}],
+                                                [{"start": 0, "end": 1, "done": 0}], [{"start": 1, "end": 3, "done": 0}])]
+        for n, meta in enumerate(odd):
+            worker.write_meta(self.at("checkpoints", f"odd{n}.safetensors"), meta)
+        self.assertEqual([j["filename"] for j in manager.Manager().jobs.values()], ["x.safetensors"])
+        for meta in odd[6:]:  # and clicking Download simply starts over
+            worker.write_meta(self.final, meta)
+            with open(self.final + worker.PART, "wb") as f:
+                f.write(b"data")
+            job = self.job()
+            job.where["total"] = 4
+            job.open_partial()
+            self.assertEqual(job.received(), 0, meta)
+            job.close(keep=False)
+
+
 class Folders(Base):
+    def test_kind_without_a_folder(self):
+        self.paths(checkpoints=["checkpoints"], empty=[])
+        with self.assertRaisesRegex(ValueError, "no folder set up"):
+            manager.destination("empty", "x.safetensors")
+
     def test_standard_folders(self):
         self.assertEqual(manager.home_folder("checkpoints"), self.at("checkpoints"))
         self.assertEqual(manager.home_folder("diffusion_models"), self.at("diffusion_models"))

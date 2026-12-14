@@ -34,6 +34,8 @@ IDLE_SECONDS = 60
 CHANGED = "The file changed on the site during the download. Start it again."
 SOURCES = {"huggingface.co", "civitai.com", "civitai.red"}
 HF = "huggingface.co"
+COMPRESSED = "The site only sends this file compressed, so it cannot be saved correctly."
+WEB_PAGE = ("text/html", "application/xhtml+xml")
 EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pth", ".pt")
 
 
@@ -65,6 +67,33 @@ def allow_gaps(fd):
     control.restype = wintypes.BOOL
     set_sparse, got = 0x900C4, wintypes.DWORD()
     return bool(control(msvcrt.get_osfhandle(fd), set_sparse, None, 0, None, 0, ctypes.byref(got), None))
+
+
+def on_disk(path):
+    """How much of the drive a file really uses: a partial download has gaps that take no space yet."""
+    try:
+        if not WINDOWS:
+            return os.stat(path).st_blocks * 512
+        import ctypes
+        from ctypes import wintypes
+        used = ctypes.WinDLL("kernel32", use_last_error=True).GetCompressedFileSizeW
+        used.argtypes, used.restype = [wintypes.LPCWSTR, wintypes.LPDWORD], wintypes.DWORD
+        high = wintypes.DWORD()
+        low = used(path, ctypes.byref(high))
+        return 0 if low == 0xFFFFFFFF and ctypes.get_last_error() else (high.value << 32) + low
+    except OSError:
+        return 0
+
+
+def drive(path):
+    """Which drive a file is on, or will be on."""
+    while True:
+        try:
+            return os.stat(path).st_dev
+        except OSError:
+            if os.path.dirname(path) == path:
+                return None
+            path = os.path.dirname(path)
 
 
 def patiently(action, *args):
@@ -183,6 +212,16 @@ def refusal(url, status, headers):
     return f"Download failed (HTTP {status})."
 
 
+def is_text(kind):
+    """An error message rather than a model, when the site does not tell how long its answer is."""
+    return kind.startswith("text/") or kind.endswith(("json", "xml"))
+
+
+def is_compressed(headers):
+    kinds = headers.get("content-encoding", "").lower().replace(" ", "").split(",")
+    return any(k in ("gzip", "x-gzip", "deflate", "compress", "br", "zstd") for k in kinds)
+
+
 def retry_after(headers):
     v = (headers.get("retry-after") or "").strip()
     return min(int(v), 60) if v.isdigit() else None
@@ -239,8 +278,10 @@ async def locate(session, url, token):
                 raise Retry(f"The site is busy (HTTP {r.status}).", retry_after(r.headers))
             if r.status not in (200, 206):
                 raise Stop(refusal(here, r.status, r.headers), repo=repo_page(url) if is_gated(r.status, r.headers) else None)
-            if r.content_type in ("text/html", "application/xhtml+xml"):
+            if r.content_type in WEB_PAGE:
                 raise Stop("The site sent a web page instead of the model. It may need a sign-in.")
+            if is_compressed(r.headers):
+                raise Stop(COMPRESSED)
             etag = r.headers.get("etag")
             etag = None if not etag or etag.startswith("W/") else etag
             if r.status == 206:
@@ -287,6 +328,11 @@ def left_empty(final):
 def remove_partial(final):
     if left_empty(final):
         patiently(os.unlink, final)
+    remove_parts(final)
+
+
+def remove_parts(final):
+    """Only our own files; whatever has the real name is left alone."""
     for suffix in (PART, META, META + ".tmp"):
         try:
             patiently(os.unlink, final + suffix)
@@ -318,15 +364,32 @@ def plan(total, ranges):
     return [{"start": i * step, "end": total - 1 if i == n - 1 else (i + 1) * step - 1, "done": 0} for i in range(n)]
 
 
+def usable(pieces, total):
+    """True when saved pieces describe a file of this size from begin to end."""
+    try:
+        at = 0
+        for p in pieces:
+            if any(type(p[k]) is not int for k in ("start", "end", "done")) or p["start"] != at:
+                return False
+            at = p["end"] + 1
+            if not 0 <= p["done"] <= at - p["start"]:
+                return False
+        return at == total > 0
+    except (TypeError, KeyError):
+        return False
+
+
 class Download:
     def __init__(self, cfg, emit):
         self.url, self.final, self.token = cfg["url"], cfg["final"], cfg.get("token")
         self.base = {k: cfg.get(k) for k in ("id", "url", "filename", "directory")}
+        self.others = cfg.get("others") or []  # downloads that were already going: their files and sizes
         self.emit = emit
         self.pieces, self.fd, self.where, self.stamp = [], None, None, 0
         self.relocating = asyncio.Lock()
         self.reporting = asyncio.Event()  # set = stop reporting
         self.finished = self.stopping = False
+        self.trouble = None  # why writing has to stop
 
     def received(self):
         return sum(p["done"] for p in self.pieces)
@@ -339,18 +402,19 @@ class Download:
         part, w, old = self.final + PART, self.where, read_meta(self.final)
         same = (old and w["ranges"] and old.get("url") == self.url and old.get("total") == w["total"]
                 and ((w["sha"] and old.get("sha") == w["sha"]) or (w["etag"] and old.get("etag") == w["etag"]))
-                and old.get("pieces") and os.path.exists(part) and os.path.getsize(part) == w["total"])
-        have = 0
+                and usable(old.get("pieces"), w["total"]) and os.path.exists(part) and os.path.getsize(part) == w["total"])
         if not same:
             remove_partial(self.final)  # of no use any more
         elif left_empty(self.final):
             patiently(os.unlink, self.final)
-        if same:
-            blocks = getattr(os.stat(part), "st_blocks", None)  # not on Windows
-            have = sum(p["done"] for p in old["pieces"]) if blocks is None else min(blocks * 512, w["total"])
-        short = w["total"] - have + RESERVE - shutil.disk_usage(os.path.dirname(self.final)).free
+        here = drive(self.final)
+        others = sum(max(0, o["total"] - on_disk(o["final"] + PART)) for o in self.others
+                     if drive(o["final"]) == here and not os.path.exists(o["final"]))
+        self.others = []  # only true at the start; by the time a file starts over they may be gone
+        short = max(0, w["total"] - on_disk(part)) + others + RESERVE - self.free()
         if short > 0:
-            raise Stop(f"Not enough disk space: free up {short / 1e9:.1f} GB, then try again.")
+            raise Stop(f"Not enough disk space{' for this and the other downloads' if others else ''}: "
+                       f"free up {short / 1e9:.1f} GB, then try again.")
         self.fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | (0 if same else os.O_TRUNC), 0o644)
         if same:
             self.pieces = old["pieces"]
@@ -358,6 +422,17 @@ class Download:
             self.pieces = plan(w["total"], w["ranges"] and allow_gaps(self.fd))
             os.ftruncate(self.fd, w["total"])
         self.save()
+
+    def free(self):
+        return shutil.disk_usage(os.path.dirname(self.final)).free
+
+    def sync(self, how):
+        """Make sure the data is on the drive. A drive reports lost data only once, so remember it."""
+        try:
+            how(self.fd)
+        except OSError as e:
+            self.trouble = Stop(f"Could not write the file: {e.strerror or e}")
+            raise self.trouble
 
     def changed(self, etag):
         """Without a checksum, the site's own mark for a file (ETag) tells whether it is still the same one."""
@@ -384,21 +459,23 @@ class Download:
         async with session.get(self.where["at"], headers=headers_for(self.where["at"], self.token, extra), allow_redirects=False) as r:
             if r.status in (429, 500, 502, 503, 504):
                 raise Retry(f"The site is busy (HTTP {r.status}).", retry_after(r.headers))
-            if self.where["ranges"]:
-                if r.status in (301, 302, 303, 307, 308, 401, 403, 404, 410):
-                    await self.relocate(session, seen)
-                    raise Retry(f"The download link expired (HTTP {r.status}).")
-                if r.status == 200:  # the whole file instead of a part: ask whether parts are still possible
-                    await self.relocate(session, seen)
-                if r.status != 206 or r.headers.get("content-range") != f"bytes {first}-{last}/{self.where['total']}":
-                    raise Retry("The site sent the wrong part of the file.")
-                if self.changed(r.headers.get("etag")):  # also when the mark is missing
-                    raise Stop(CHANGED, keep=False)
-            elif r.status in (301, 302, 303, 307, 308, 401, 403, 404, 410):
+            if r.status in (301, 302, 303, 307, 308, 401, 403, 404, 410):
                 await self.relocate(session, seen)
                 raise Retry(f"The download link expired (HTTP {r.status}).")
-            elif r.status != 200:
-                raise Retry(f"Download failed (HTTP {r.status}).")
+            # Every answer passes these same checks before any of it is used: it is the part we asked for
+            # or the whole file, it is not compressed, and it is still the same file.
+            total, ranges = self.where["total"], self.where["ranges"]
+            size_fits = r.content_length == total or (r.content_length is None and not is_text(r.content_type))
+            whole = r.status == 200 and size_fits and r.content_type not in WEB_PAGE
+            part = ranges and r.status == 206 and r.headers.get("content-range") == f"bytes {first}-{last}/{total}"
+            if not whole and not part:
+                raise Retry(f"The site sent something other than the file (HTTP {r.status}).")
+            if is_compressed(r.headers):
+                raise Retry(COMPRESSED)
+            if self.changed(r.headers.get("etag")):  # also when the mark is missing
+                raise Stop(CHANGED, keep=False)
+            if ranges and whole:
+                raise OnlyWhole({**self.where, "ranges": False})
             buf = bytearray()
             async for chunk in r.content.iter_any():
                 buf += chunk
@@ -413,6 +490,8 @@ class Download:
             raise Retry("The connection closed early.")
 
     async def put(self, p, data):
+        if self.trouble:
+            raise self.trouble
         at = p["start"] + p["done"]
 
         def write():
@@ -460,9 +539,14 @@ class Download:
             if now - saved >= 5:
                 saved = now
                 snap = [dict(p) for p in self.pieces]
-                await asyncio.to_thread(flush, self.fd)
-                await asyncio.to_thread(write_meta, self.final, {
-                    **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
+                await asyncio.to_thread(self.sync, flush)
+                try:
+                    await asyncio.to_thread(write_meta, self.final, {
+                        **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
+                    if await asyncio.to_thread(self.free) < RESERVE // 2 and self.received() < self.where["total"]:
+                        self.trouble = Stop("The drive is almost full. Free up some space, then click Download again.")
+                except OSError:
+                    pass  # busy for a moment; the next round tries again
             try:
                 await asyncio.wait_for(self.reporting.wait(), 0.5)
             except asyncio.TimeoutError:
@@ -508,7 +592,9 @@ class Download:
 
     def finish(self):
         part, total = self.final + PART, self.where["total"]
-        os.fsync(self.fd)
+        if self.trouble:
+            raise self.trouble
+        self.sync(os.fsync)
         self.save()
         self.emit(t="verify", received=total, total=total)
         if os.path.getsize(part) != total:
@@ -522,18 +608,19 @@ class Download:
         try:
             put_in_place(part, self.final)
         except FileExistsError:
-            raise Stop("A file with this name appeared meanwhile. It was left alone.")
+            remove_parts(self.final)  # nothing could ever use it again
+            raise Stop("A file with this name appeared meanwhile. It was left alone, and this download was removed.")
         self.finished = True
         remove_partial(self.final)
 
     def close(self, keep):
         if self.fd is not None:
-            if keep and self.where and os.path.exists(self.final + PART):
+            if keep and self.where and not self.trouble and os.path.exists(self.final + PART):
                 try:
-                    flush(self.fd)
+                    self.sync(flush)
                     self.save()
-                except OSError:
-                    pass
+                except (OSError, Stop):
+                    pass  # the last saved progress still holds
             os.close(self.fd)
             self.fd = None
         if not keep:
@@ -574,7 +661,10 @@ async def main():
     if job.finished:  # it was saved just as a stop came in
         end = {"outcome": "completed"}
     else:
-        job.close(keep)
+        try:
+            job.close(keep)
+        except OSError:
+            pass  # the partial file could not be removed; the outcome still has to be told
     emit(t="end", received=job.received(), **end)
     os._exit(0)  # stdin may still be open
 

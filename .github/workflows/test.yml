@@ -1,6 +1,7 @@
 name: Test
 on:
   push:
+    branches: ["**"]  # not again for a release of an already tested version
   pull_request:
   workflow_dispatch:
 permissions:
@@ -38,6 +39,8 @@ jobs:
           pip install -r requirements.txt
       - name: Test rare file problems
         run: python ComfyUI/custom_nodes/comfy-server-downloader/tests/test_files.py
+      - name: Test every way a site can behave
+        run: python ComfyUI/custom_nodes/comfy-server-downloader/tests/test_sites.py
       - name: Test
         working-directory: ComfyUI
         run: |

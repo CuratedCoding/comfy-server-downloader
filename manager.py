@@ -63,6 +63,8 @@ def destination(directory, filename):
         raise ValueError("Windows does not allow this file name.")
     if not filename.lower().endswith(worker.EXTENSIONS):
         raise ValueError("Only model files can be downloaded (" + ", ".join(worker.EXTENSIONS) + ").")
+    if not folder_paths.get_folder_paths(kind):
+        raise ValueError(f"ComfyUI has no folder set up for '{directory}'.")
     root = os.path.realpath(home_folder(kind))
     final = os.path.realpath(os.path.join(root, *parts))
     if os.path.commonpath([root, final]) != root or final == root:
@@ -109,7 +111,11 @@ class Manager:
             meta = worker.read_meta(final)
             try:
                 expected, existing = destination(meta["directory"], meta["filename"])
-                if expected != os.path.realpath(final) or existing or not worker.source_allowed(meta["url"]):
+                if (expected != os.path.realpath(final) or not worker.source_allowed(meta["url"])
+                        or not worker.usable(meta["pieces"], meta["total"])):
+                    continue
+                if existing and os.path.realpath(existing) == expected:
+                    worker.remove_parts(final)  # the file itself is there, so this can never be used again
                     continue
                 self.add(id=meta["id"], url=meta["url"], filename=meta["filename"], directory=meta["directory"],
                          final=final, status="paused", total=meta["total"],
@@ -119,7 +125,7 @@ class Manager:
                     worker.patiently(os.unlink, final)
             except OSError as e:
                 log.warning("[server-downloads] could not tidy up %s: %s", final, e.strerror)
-            except (TypeError, KeyError, ValueError):
+            except Exception:  # noqa: BLE001 - one odd file must never stop the rest
                 log.warning("[server-downloads] ignoring unreadable partial download: %s", final)
 
     # ---- actions --------------------------------------------------------
@@ -173,6 +179,8 @@ class Manager:
 
     def launch(self, job):
         job["want"] = None
+        job["others"] = [{"final": j["final"], "total": j["total"]} for j in self.jobs.values()
+                         if j is not job and j["status"] in ACTIVE and j["total"]]
         self.touch(job, status="pending", error=None, repo=None, speed=None)
         job["task"] = asyncio.create_task(self.run(job))
 
@@ -183,7 +191,7 @@ class Manager:
                 sys.executable, "-u", os.path.join(HERE, "worker.py"),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, **NO_WINDOW)
             job["proc"] = proc
-            cfg = {k: job[k] for k in ("id", "url", "filename", "directory", "final")}
+            cfg = {k: job[k] for k in ("id", "url", "filename", "directory", "final", "others")}
             proc.stdin.write((json.dumps({**cfg, "token": token()}) + "\n").encode())
             if job["want"]:  # asked while this process was starting
                 proc.stdin.write(b"cancel\n" if job["want"] == "cancel" else b"pause\n")
