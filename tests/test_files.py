@@ -436,7 +436,7 @@ class Drive(Base):
 
     def test_write_error_is_never_forgotten(self):
         """A drive reports lost data once. After that the same call succeeds, but the data is still gone."""
-        for name, owner, seconds in (("flush", worker, 5.5), ("fsync", worker.os, 0)):
+        for name, owner, seconds in (("flush", worker, 8), ("fsync", worker.os, 0)):
             real, calls = getattr(owner, name), []
 
             def once(fd):
@@ -461,7 +461,7 @@ class Drive(Base):
                 raise PermissionError(13, "in use")
             return real(*args)
         with mock.patch.object(worker, "write_meta", once):
-            _, stop, told = self.fetch(7)
+            _, stop, told = self.fetch(8)
         self.assertIsNone(stop)
         self.assertGreater(len([m for m in told if m["t"] == "progress"]), 12)
 
@@ -479,7 +479,7 @@ class Drive(Base):
         write = worker.write_meta
         with mock.patch.object(worker.shutil, "disk_usage", usage), mock.patch.object(worker, "write_meta", save):
             self.allow_local = lambda: self.swap("RESERVE", 1000)
-            _, stop, _ = self.fetch(5.5)
+            _, stop, _ = self.fetch(8)
         self.assertIn("almost full", str(stop))
         self.assertTrue(stop.keep)
         self.assertTrue(os.path.exists(self.final + worker.PART))
@@ -524,10 +524,13 @@ class Drive(Base):
         with open(path, "wb") as f:
             if not worker.allow_gaps(f.fileno()):
                 self.skipTest("this drive cannot leave gaps")
-            f.truncate(200 * worker.MIB)
+            began = time.monotonic()
+            worker.set_size(f.fileno(), 3000 * worker.MIB)
+            self.assertLess(time.monotonic() - began, 1)  # also: no waiting while it fills up with zeros
             f.write(os.urandom(worker.MIB))
             f.flush()
             os.fsync(f.fileno())
+        self.assertEqual(os.path.getsize(path), 3000 * worker.MIB)
         self.assertGreaterEqual(worker.on_disk(path), worker.MIB)
         self.assertLess(worker.on_disk(path), 50 * worker.MIB)
         self.assertEqual(worker.on_disk(path + "x"), 0)

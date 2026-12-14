@@ -69,6 +69,22 @@ def allow_gaps(fd):
     return bool(control(msvcrt.get_osfhandle(fd), set_sparse, None, 0, None, 0, ctypes.byref(got), None))
 
 
+def set_size(fd, size):
+    """Give a new file its full size at once. Python's own way writes the whole file full of zeros on Windows."""
+    if not WINDOWS:
+        os.ftruncate(fd, size)
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    change = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    change.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    change.restype = wintypes.BOOL
+    end_of_file, value = 6, ctypes.c_longlong(size)
+    if not change(msvcrt.get_osfhandle(fd), end_of_file, ctypes.byref(value), ctypes.sizeof(value)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def on_disk(path):
     """How much of the drive a file really uses: a partial download has gaps that take no space yet."""
     try:
@@ -420,7 +436,7 @@ class Download:
             self.pieces = old["pieces"]
         else:
             self.pieces = plan(w["total"], w["ranges"] and allow_gaps(self.fd))
-            os.ftruncate(self.fd, w["total"])
+            set_size(self.fd, w["total"])
         self.save()
 
     def free(self):
