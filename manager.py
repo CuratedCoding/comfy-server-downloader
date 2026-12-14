@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 
@@ -13,8 +14,10 @@ from . import worker
 
 log = logging.getLogger("server-downloads")
 HERE = os.path.dirname(os.path.abspath(__file__))
+WINDOWS_NAMES = re.compile(r'[<>:"|?*]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)', re.I)
 NOT_MODELS = {"custom_nodes", "datasets", "configs"}
 ACTIVE = ("pending", "downloading", "verifying")
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}  # no black box popping up
 HELD = ACTIVE + ("paused",)
 PUBLIC = ("id", "url", "filename", "directory", "status", "received", "total", "speed", "error", "repo", "seq")
 KEEP_FINISHED = 50
@@ -55,6 +58,8 @@ def destination(directory, filename):
     parts = filename.replace("\\", "/").split("/")
     if any(p in ("", ".", "..") or p.startswith(".") or any(ord(c) < 32 for c in p) for p in parts):
         raise ValueError("The file name is not allowed.")
+    if os.name == "nt" and any(WINDOWS_NAMES.search(p) for p in parts):
+        raise ValueError("Windows does not allow this file name.")
     if not filename.lower().endswith(worker.EXTENSIONS):
         raise ValueError("Only model files can be downloaded (" + ", ".join(worker.EXTENSIONS) + ").")
     root = os.path.realpath(home_folder(kind))
@@ -169,7 +174,7 @@ class Manager:
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-u", os.path.join(HERE, "worker.py"),
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, **NO_WINDOW)
             job["proc"] = proc
             cfg = {k: job[k] for k in ("id", "url", "filename", "directory", "final")}
             proc.stdin.write((json.dumps({**cfg, "token": token()}) + "\n").encode())

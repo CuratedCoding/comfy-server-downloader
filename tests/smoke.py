@@ -1,5 +1,5 @@
-"""Checks a running ComfyUI that has this plugin: python tests/smoke.py http://127.0.0.1:8188 <models folder>
-Downloads one 67 MB model. Uses only Python's standard library."""
+"""Checks a running ComfyUI that has this extension: python tests/smoke.py http://127.0.0.1:8188 <models folder>
+Downloads a 67 MB and a 1.26 GB model. Uses only Python's standard library."""
 import hashlib
 import json
 import os
@@ -44,7 +44,7 @@ def wait(job, *until):
 
 
 page = call("/")[1]
-check("the page loads the plugin before its own scripts", 0 <= page.find("server_downloads/bridge.js") <= page.find("<script") + 40)
+check("the page loads the extension before its own scripts", 0 <= page.find("server_downloads/bridge.js") <= page.find("<script") + 40)
 check("other sites are refused", "error" in start("https://example.com/a.safetensors", "a.safetensors", "vae"))
 check("folders outside the models folder are refused", "error" in start(URL, "../../a.safetensors", "vae"))
 check("files that are not models are refused", "error" in start(URL, "a.py", "vae"))
@@ -64,4 +64,51 @@ check("no partial files are left", not any(".dlpart" in n for n in os.listdir(os
 check("ComfyUI lists it", NAME in call("/models/upscale_models")[1])
 again = start(URL, NAME, "upscale_models")["job"]
 check("an existing file is not downloaded again", again["status"] == "completed")
+
+# A big file comes in eight pieces: pause it, check that it stays paused, resume it, compare the checksum.
+BIG = "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/clip_vision/clip_vision_h.safetensors"
+BIG_NAME, BIG_SHA = "clip_vision_h.safetensors", "64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161"
+
+
+def control(job, action):
+    return json.loads(call("/server_downloads/control", {"ref": job["id"], "action": action})[1])["ok"]
+
+
+def state(job):
+    return next(j for j in json.loads(call("/server_downloads/jobs")[1])["jobs"] if j["id"] == job["id"])
+
+
+folder = os.path.join(MODELS, "clip_vision")
+path = os.path.join(folder, BIG_NAME)
+job = start(BIG, BIG_NAME, "clip_vision")["job"]
+for _ in range(1200):
+    if state(job)["received"] > 0 or state(job)["status"] in ("completed", "error"):
+        break
+    time.sleep(0.05)
+paused = control(job, "pause")
+time.sleep(4)
+first = state(job)
+time.sleep(2)
+check("a big download pauses part-way", paused and first["status"] == "paused" and 0 < first["received"] < first["total"]
+      and state(job)["received"] == first["received"], state(job))
+print("     paused at", first["received"], "of", first["total"])
+control(job, "resume")
+done = wait(job, "completed", "error")
+check("it resumes and finishes", done["status"] == "completed", done)
+good = False
+if os.path.isfile(path):
+    with open(path, "rb") as f:
+        good = hashlib.file_digest(f, "sha256").hexdigest() == BIG_SHA
+check("the resumed file is undamaged", good, path)
+if os.path.isfile(path):
+    os.unlink(path)
+job = start(BIG, BIG_NAME, "clip_vision")["job"]
+for _ in range(1200):
+    if state(job)["received"] > 0 or state(job)["status"] in ("completed", "error"):
+        break
+    time.sleep(0.05)
+control(job, "cancel")
+time.sleep(4)
+check("cancel removes the partial file", state(job)["status"] == "cancelled"
+      and not any(n.startswith(BIG_NAME) for n in os.listdir(folder)), state(job))
 sys.exit(1 if failed else 0)

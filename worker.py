@@ -12,7 +12,9 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sys
+import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
@@ -33,7 +35,45 @@ HF = "huggingface.co"
 EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pth", ".pt")
 
 
-flush = getattr(os, "fdatasync", os.fsync)  # macOS has no fdatasync
+WINDOWS = os.name == "nt"
+flush = getattr(os, "fdatasync", os.fsync)  # macOS and Windows have no fdatasync
+_one_writer = threading.Lock()
+
+
+def write_at(fd, data, at):
+    """Write at a position. Windows has no pwrite, so there the pieces take turns."""
+    if hasattr(os, "pwrite"):
+        return os.pwrite(fd, data, at)
+    with _one_writer:
+        os.lseek(fd, at, os.SEEK_SET)
+        return os.write(fd, data)
+
+
+def allow_gaps(fd):
+    """Windows fills the space before each later piece with zeros unless the file is marked sparse.
+    Returns False when the drive cannot do that."""
+    if not WINDOWS:
+        return True
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    control = ctypes.WinDLL("kernel32", use_last_error=True).DeviceIoControl
+    control.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                        wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD, wintypes.LPVOID]
+    control.restype = wintypes.BOOL
+    set_sparse, got = 0x900C4, wintypes.DWORD()
+    return bool(control(msvcrt.get_osfhandle(fd), set_sparse, None, 0, None, 0, ctypes.byref(got), None))
+
+
+def patiently(action, *args):
+    """On Windows a virus scanner can hold a file for a moment; try again for up to two seconds."""
+    for left in range(20 if WINDOWS else 0, -1, -1):
+        try:
+            return action(*args)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.1)
 
 
 class Stop(Exception):
@@ -220,13 +260,13 @@ def write_meta(final, meta):
         json.dump(meta, f)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, final + META)
+    patiently(os.replace, tmp, final + META)
 
 
 def remove_partial(final):
     for suffix in (PART, META, META + ".tmp"):
         try:
-            os.unlink(final + suffix)
+            patiently(os.unlink, final + suffix)
         except FileNotFoundError:
             pass
 
@@ -240,7 +280,7 @@ def put_in_place(part, final):
     except OSError:  # this drive has no hard links (exFAT, some network drives)
         os.close(os.open(final, os.O_CREAT | os.O_EXCL))  # claims the name, or fails if it is taken
         try:
-            os.replace(part, final)
+            patiently(os.replace, part, final)
         except OSError:
             os.unlink(final)
             raise
@@ -274,14 +314,18 @@ class Download:
         same = (old and w["ranges"] and old.get("url") == self.url and old.get("total") == w["total"]
                 and ((w["sha"] and old.get("sha") == w["sha"]) or (w["etag"] and old.get("etag") == w["etag"]))
                 and old.get("pieces") and os.path.exists(part) and os.path.getsize(part) == w["total"])
-        self.pieces = old["pieces"] if same else plan(w["total"], w["ranges"])
-        have = min(os.stat(part).st_blocks * 512, w["total"]) if same else 0
-        disk = os.statvfs(os.path.dirname(self.final))
-        short = w["total"] - have + RESERVE - disk.f_bavail * disk.f_frsize
+        have = 0
+        if same:
+            blocks = getattr(os.stat(part), "st_blocks", None)  # not on Windows
+            have = sum(p["done"] for p in old["pieces"]) if blocks is None else min(blocks * 512, w["total"])
+        short = w["total"] - have + RESERVE - shutil.disk_usage(os.path.dirname(self.final)).free
         if short > 0:
             raise Stop(f"Not enough disk space: free up {short / 1e9:.1f} GB, then try again.")
-        self.fd = os.open(part, os.O_RDWR | os.O_CREAT | (0 if same else os.O_TRUNC), 0o644)
-        if not same:
+        self.fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | (0 if same else os.O_TRUNC), 0o644)
+        if same:
+            self.pieces = old["pieces"]
+        else:
+            self.pieces = plan(w["total"], w["ranges"] and allow_gaps(self.fd))
             os.ftruncate(self.fd, w["total"])
         self.save()
 
@@ -329,7 +373,7 @@ class Download:
         def write():
             view, off = memoryview(data), 0
             while off < len(data):
-                off += os.pwrite(self.fd, view[off:], at + off)
+                off += write_at(self.fd, view[off:], at + off)
         await asyncio.to_thread(write)
         p["done"] += len(data)
 
@@ -409,6 +453,8 @@ class Download:
             with open(part, "rb") as f:
                 if hashlib.file_digest(f, "sha256").hexdigest() != self.where["sha"]:
                     raise Stop("The finished file is damaged (checksum does not match). Try again.", keep=False)
+        os.close(self.fd)  # Windows cannot move or remove an open file
+        self.fd = None
         try:
             put_in_place(part, self.final)
         except FileExistsError:
@@ -435,12 +481,17 @@ async def main():
         print(json.dumps(kw), flush=True)
 
     loop = asyncio.get_running_loop()
-    stdin = asyncio.StreamReader()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stdin), sys.stdin)
-    job = Download(json.loads(await stdin.readline()), emit)
+    job = Download(json.loads(sys.stdin.buffer.readline()), emit)
     work = asyncio.create_task(job.run())
-    asked = asyncio.create_task(stdin.readline())  # "pause", or b"" when ComfyUI goes away
-    await asyncio.wait({work, asked}, return_when=asyncio.FIRST_COMPLETED)
+    asked = asyncio.Event()
+
+    def listen():  # a thread, because Windows cannot wait for this input any other way
+        sys.stdin.buffer.readline()  # "pause", or nothing when ComfyUI goes away
+        loop.call_soon_threadsafe(asked.set)
+
+    threading.Thread(target=listen, daemon=True).start()
+    stop = asyncio.create_task(asked.wait())
+    await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     keep, end = True, {"outcome": "paused"}
     if not work.done():
         work.cancel()
