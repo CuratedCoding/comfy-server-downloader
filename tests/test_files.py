@@ -8,6 +8,9 @@ import types
 import unittest
 from unittest import mock
 
+from aiohttp import web
+from aiohttp.resolver import ThreadedResolver
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 folder_paths = types.ModuleType("folder_paths")  # a small stand-in for ComfyUI's own module
 folder_paths.map_legacy = lambda name: {"unet": "diffusion_models", "clip": "text_encoders"}.get(name, name)
@@ -81,9 +84,13 @@ class ChangedFile(Base):
         with self.assertRaises(worker.Stop):
             self.relocate(self.job(sha="a"), sha="b")
 
-    def test_piece_from_a_changed_file_is_refused(self):
+    def test_piece_from_a_changed_or_unmarked_file_is_refused(self):
+        for mark in ({"etag": '"v2"'}, {"etag": 'W/"v1"'}, {}):
+            self.refuses_piece(mark)
+
+    def refuses_piece(self, mark):
         class Answer:
-            status, headers = 206, {"content-range": "bytes 0-3/4", "etag": '"v2"'}
+            status, headers = 206, {"content-range": "bytes 0-3/4", **mark}
 
             async def __aenter__(self):
                 return self
@@ -92,8 +99,108 @@ class ChangedFile(Base):
                 return False
         session = mock.Mock()
         session.get = lambda *_, **__: Answer()
-        with self.assertRaises(worker.Stop):
+        with self.assertRaises(worker.Stop) as caught:
             asyncio.run(self.job().fetch_piece(session, {"start": 0, "end": 3, "done": 0}))
+        self.assertFalse(caught.exception.keep)
+
+
+class NoIdentity(Base):
+    """A site that sends neither a checksum nor a usable ETag, with a file that changes between requests."""
+
+    SIZE = 3 * worker.MIB
+
+    async def site(self, first, weak=False):
+        """The first real request is answered as `first` says (drop or hang); all later ones get the new file."""
+        self.asked, self.reached = [], asyncio.Event()
+        mark = {"ETag": 'W/"x"'} if weak else {}
+
+        async def file(request):
+            wanted = request.headers.get("Range")
+            if wanted == "bytes=0-0":
+                return web.Response(status=206, body=b"?", headers={"Content-Range": f"bytes 0-0/{self.SIZE}", **mark})
+            self.asked.append(wanted)
+            if wanted:
+                a, b = map(int, wanted[6:].split("-"))
+                return web.Response(status=206, body=b"1" * (b - a + 1),
+                                    headers={"Content-Range": f"bytes {a}-{b}/{self.SIZE}", **mark})
+            if len(self.asked) > 1:
+                return web.Response(body=b"2" * self.SIZE, headers=mark)
+            answer = web.StreamResponse(headers={"Content-Length": str(self.SIZE), **mark})
+            await answer.prepare(request)
+            await answer.write(b"1" * (2 * worker.MIB + 1000))
+            self.reached.set()
+            if first == "hang":
+                await asyncio.sleep(3)
+            await asyncio.sleep(0.3)
+            if request.transport:
+                request.transport.close()
+            return answer
+
+        app = web.Application()
+        app.router.add_get("/x", file)
+        runner = web.AppRunner(app, shutdown_timeout=0)
+        await runner.setup()
+        place = web.TCPSite(runner, "127.0.0.1", 0)
+        await place.start()
+        self.address = f"http://127.0.0.1:{place._server.sockets[0].getsockname()[1]}/x"
+        return runner
+
+    def download(self):
+        return worker.Download({"id": "1", "url": self.address, "filename": "x.safetensors",
+                                "directory": "checkpoints", "final": self.final}, lambda **_: None)
+
+    def allow_local(self):
+        for name, value in (("PublicResolver", ThreadedResolver), ("SPLIT_FROM", worker.MIB), ("RESERVE", 0)):
+            patch = mock.patch.object(worker, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def finished_from_scratch(self):
+        self.assertEqual(self.asked, [None, None])  # two whole transfers, never a part of one
+        with open(self.final, "rb") as f:
+            self.assertEqual(f.read(), b"2" * self.SIZE)
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+
+    def test_lost_connection_starts_over(self):
+        self.allow_local()
+
+        async def go():
+            runner = await self.site("drop")
+            job = self.download()
+            await job.run()
+            self.assertEqual(len(job.pieces), 1)
+            await runner.cleanup()
+        asyncio.run(go())
+        self.finished_from_scratch()
+
+    def test_pause_then_resume_starts_over(self):
+        self.allow_local()
+
+        async def go():
+            runner = await self.site("hang", weak=True)
+            job = self.download()
+            work = asyncio.create_task(job.run())
+            await asyncio.wait_for(self.reached.wait(), 10)
+            while not job.received():
+                await asyncio.sleep(0.02)
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            job.close(keep=True)
+            self.assertTrue(os.path.exists(self.final + worker.PART))
+            await self.download().run()
+            await runner.cleanup()
+        asyncio.run(go())
+        self.finished_from_scratch()
+
+    def test_new_link_never_turns_on_continuing(self):
+        job = self.job(etag=None)
+        job.where["ranges"] = False
+
+        async def locate(*_):
+            return {"at": "new", "total": 4, "ranges": True, "etag": '"v2"', "sha": None}
+        with mock.patch.object(worker, "locate", locate):
+            asyncio.run(job.relocate(None, 0))
+        self.assertFalse(job.where["ranges"])
 
 
 class Interrupted(Base):
@@ -110,6 +217,37 @@ class Interrupted(Base):
         with open(self.final, "rb") as f:
             self.assertEqual(f.read(), b"data")
         self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+
+    def test_startup_removes_the_empty_file_and_keeps_the_download(self):
+        self.interrupted()
+        jobs = list(manager.Manager().jobs.values())
+        self.assertEqual([(j["status"], j["received"]) for j in jobs], [("paused", 4)])
+        self.assertEqual(sorted(os.listdir(self.folder)), ["x.safetensors" + worker.PART, "x.safetensors" + worker.META])
+        job = self.job()
+        job.open_partial()
+        self.assertEqual(job.received(), 4)  # nothing has to be downloaded again
+        job.finish()
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+
+    def test_startup_leaves_the_empty_file_when_the_download_is_not_for_it(self):
+        def other_name(meta):
+            meta["filename"] = "y.safetensors"
+
+        def other_folder(meta):
+            meta["directory"] = "diffusion_models"
+
+        def other_size(meta):
+            meta["total"] = 5
+
+        def no_pieces(meta):
+            meta["pieces"] = None
+        for spoil in (other_name, other_folder, other_size, no_pieces):
+            self.interrupted()
+            meta = worker.read_meta(self.final)
+            spoil(meta)
+            worker.write_meta(self.final, meta)
+            manager.Manager()
+            self.assertTrue(os.path.exists(self.final), spoil.__name__)
 
     def test_cancel_also_removes_the_empty_file(self):
         self.interrupted()

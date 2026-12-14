@@ -9,6 +9,17 @@ import urllib.error
 import urllib.request
 
 BASE, MODELS = sys.argv[1].rstrip("/"), sys.argv[2]
+LEFT = os.path.join(MODELS, "vae", "interrupted.safetensors")
+if BASE == "plant":  # before ComfyUI starts: what an interruption at the last moment leaves behind
+    os.makedirs(os.path.dirname(LEFT), exist_ok=True)
+    open(LEFT, "wb").close()
+    with open(LEFT + ".dlpart", "wb") as f:
+        f.write(b"data")
+    with open(LEFT + ".dlpart.json", "w", encoding="utf-8") as f:
+        json.dump({"id": "planted", "url": "https://huggingface.co/a/b/resolve/main/interrupted.safetensors",
+                   "filename": "interrupted.safetensors", "directory": "vae", "total": 4, "etag": None, "sha": "0" * 64,
+                   "pieces": [{"start": 0, "end": 3, "done": 4}]}, f)
+    sys.exit()
 URL = "https://huggingface.co/Comfy-Org/Real-ESRGAN_repackaged/resolve/main/RealESRGAN_x4plus.safetensors"
 NAME, SHA = "RealESRGAN_x4plus.safetensors", "37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb"
 failed = []
@@ -45,6 +56,12 @@ def wait(job, *until):
 
 page = call("/")[1]
 check("the page loads the extension before its own scripts", 0 <= page.find("server_downloads/bridge.js") <= page.find("<script") + 40)
+if os.path.exists(LEFT + ".dlpart"):
+    jobs = json.loads(call("/server_downloads/jobs")[1])["jobs"]
+    check("an interrupted download is back as paused", [(j["id"], j["status"]) for j in jobs] == [("planted", "paused")], jobs)
+    check("ComfyUI does not list its empty file", "interrupted.safetensors" not in json.loads(call("/models/vae")[1]))
+    check("its partial file is kept", os.path.getsize(LEFT + ".dlpart") == 4 and os.path.exists(LEFT + ".dlpart.json"))
+    call("/server_downloads/control", {"ref": "planted", "action": "cancel"})
 check("other sites are refused", "error" in start("https://example.com/a.safetensors", "a.safetensors", "vae"))
 check("folders outside the models folder are refused", "error" in start(URL, "../../a.safetensors", "vae"))
 check("files that are not models are refused", "error" in start(URL, "a.py", "vae"))

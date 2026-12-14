@@ -114,6 +114,11 @@ class Manager:
                 self.add(id=meta["id"], url=meta["url"], filename=meta["filename"], directory=meta["directory"],
                          final=final, status="paused", total=meta["total"],
                          received=sum(p["done"] for p in meta["pieces"]))
+                # ComfyUI would list an empty file as a model, so it goes now; the download itself stays.
+                if worker.left_empty(final) and os.path.getsize(final + worker.PART) == meta["total"]:
+                    worker.patiently(os.unlink, final)
+            except OSError as e:
+                log.warning("[server-downloads] could not tidy up %s: %s", final, e.strerror)
             except (TypeError, KeyError, ValueError):
                 log.warning("[server-downloads] ignoring unreadable partial download: %s", final)
 

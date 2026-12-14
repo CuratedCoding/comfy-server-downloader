@@ -239,7 +239,9 @@ async def locate(session, url, token):
                 m = re.fullmatch(r"bytes 0-0/(\d+)", r.headers.get("content-range", ""))
                 if not m:
                     raise Stop("The site gave an unreadable answer about the file size.")
-                return {"at": here, "total": int(m.group(1)), "ranges": True, "etag": etag, "sha": sha}
+                # With no checksum and no ETag nothing shows that two parts belong to the same file,
+                # so such a file is fetched in one go and always starts over.
+                return {"at": here, "total": int(m.group(1)), "ranges": bool(sha or etag), "etag": etag, "sha": sha}
             size = r.headers.get("content-length", "")
             if not size.isdigit() or int(size) <= 0:
                 raise Stop("The site did not say how big the file is, so it cannot be checked.")
@@ -327,12 +329,14 @@ class Download:
 
     def open_partial(self):
         part, w, old = self.final + PART, self.where, read_meta(self.final)
-        if left_empty(self.final):
-            patiently(os.unlink, self.final)
         same = (old and w["ranges"] and old.get("url") == self.url and old.get("total") == w["total"]
                 and ((w["sha"] and old.get("sha") == w["sha"]) or (w["etag"] and old.get("etag") == w["etag"]))
                 and old.get("pieces") and os.path.exists(part) and os.path.getsize(part) == w["total"])
         have = 0
+        if not same:
+            remove_partial(self.final)  # of no use any more
+        elif left_empty(self.final):
+            patiently(os.unlink, self.final)
         if same:
             blocks = getattr(os.stat(part), "st_blocks", None)  # not on Windows
             have = sum(p["done"] for p in old["pieces"]) if blocks is None else min(blocks * 512, w["total"])
@@ -360,7 +364,7 @@ class Download:
             if (new["total"] != self.where["total"] or (self.where["sha"] and new["sha"] != self.where["sha"])
                     or self.changed(new["etag"])):
                 raise Stop(CHANGED, keep=False)
-            self.where = {**new, "sha": self.where["sha"]}
+            self.where = {**new, "sha": self.where["sha"], "ranges": self.where["ranges"]}
             self.stamp += 1
 
     async def fetch_piece(self, session, p):
@@ -375,8 +379,11 @@ class Download:
                     raise Retry(f"The download link expired (HTTP {r.status}).")
                 if r.status != 206 or r.headers.get("content-range") != f"bytes {first}-{last}/{self.where['total']}":
                     raise Retry("The site sent the wrong part of the file.")
-                if r.headers.get("etag") and self.changed(r.headers["etag"]):
+                if self.changed(r.headers.get("etag")):  # also when the mark is missing
                     raise Stop(CHANGED, keep=False)
+            elif r.status in (301, 302, 303, 307, 308, 401, 403, 404, 410):
+                await self.relocate(session, seen)
+                raise Retry(f"The download link expired (HTTP {r.status}).")
             elif r.status != 200:
                 raise Retry(f"Download failed (HTTP {r.status}).")
             buf = bytearray()
