@@ -36,6 +36,8 @@ jobs:
             pip install torch torchvision torchaudio
           fi
           pip install -r requirements.txt
+      - name: Test rare file problems
+        run: python ComfyUI/custom_nodes/comfy-server-downloader/tests/test_files.py
       - name: Test
         working-directory: ComfyUI
         run: |

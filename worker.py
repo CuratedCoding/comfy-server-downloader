@@ -31,6 +31,7 @@ MAX_PIECES = 8
 RESERVE = 512 * MIB
 MAX_TRIES = 5
 IDLE_SECONDS = 60
+CHANGED = "The file changed on the site during the download. Start it again."
 SOURCES = {"huggingface.co", "civitai.com", "civitai.red"}
 HF = "huggingface.co"
 EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pth", ".pt")
@@ -264,7 +265,18 @@ def write_meta(final, meta):
     patiently(os.replace, tmp, final + META)
 
 
+def left_empty(final):
+    """True when the server stopped while put_in_place was naming a finished file: an empty file
+    has the real name and our partial download is still beside it."""
+    try:
+        return os.path.getsize(final) == 0 and os.path.isfile(final + PART) and os.path.isfile(final + META)
+    except OSError:
+        return False
+
+
 def remove_partial(final):
+    if left_empty(final):
+        patiently(os.unlink, final)
     for suffix in (PART, META, META + ".tmp"):
         try:
             patiently(os.unlink, final + suffix)
@@ -279,6 +291,9 @@ def put_in_place(part, final):
     except FileExistsError:
         raise
     except OSError:  # this drive has no hard links (exFAT, some network drives)
+        if WINDOWS:  # there a rename never replaces a file
+            patiently(os.rename, part, final)
+            return
         os.close(os.open(final, os.O_CREAT | os.O_EXCL))  # claims the name, or fails if it is taken
         try:
             patiently(os.replace, part, final)
@@ -312,6 +327,8 @@ class Download:
 
     def open_partial(self):
         part, w, old = self.final + PART, self.where, read_meta(self.final)
+        if left_empty(self.final):
+            patiently(os.unlink, self.final)
         same = (old and w["ranges"] and old.get("url") == self.url and old.get("total") == w["total"]
                 and ((w["sha"] and old.get("sha") == w["sha"]) or (w["etag"] and old.get("etag") == w["etag"]))
                 and old.get("pieces") and os.path.exists(part) and os.path.getsize(part) == w["total"])
@@ -330,14 +347,19 @@ class Download:
             os.ftruncate(self.fd, w["total"])
         self.save()
 
+    def changed(self, etag):
+        """Without a checksum, the site's own mark for a file (ETag) tells whether it is still the same one."""
+        return not self.where["sha"] and self.where["etag"] is not None and etag != self.where["etag"]
+
     async def relocate(self, session, seen):
         """Site links expire; ask for a fresh one, once for all pieces."""
         async with self.relocating:
             if self.stamp != seen:
                 return
             new = await locate(session, self.url, self.token)
-            if new["total"] != self.where["total"] or (self.where["sha"] and new["sha"] != self.where["sha"]):
-                raise Stop("The file changed on the site during the download. Start it again.", keep=False)
+            if (new["total"] != self.where["total"] or (self.where["sha"] and new["sha"] != self.where["sha"])
+                    or self.changed(new["etag"])):
+                raise Stop(CHANGED, keep=False)
             self.where = {**new, "sha": self.where["sha"]}
             self.stamp += 1
 
@@ -353,6 +375,8 @@ class Download:
                     raise Retry(f"The download link expired (HTTP {r.status}).")
                 if r.status != 206 or r.headers.get("content-range") != f"bytes {first}-{last}/{self.where['total']}":
                     raise Retry("The site sent the wrong part of the file.")
+                if r.headers.get("etag") and self.changed(r.headers["etag"]):
+                    raise Stop(CHANGED, keep=False)
             elif r.status != 200:
                 raise Retry(f"Download failed (HTTP {r.status}).")
             buf = bytearray()

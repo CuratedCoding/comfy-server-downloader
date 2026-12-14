@@ -42,12 +42,13 @@ def token():
 
 
 def home_folder(kind):
-    """Where new files of this kind go: ComfyUI's models folder, unless extra_model_paths.yaml
-    names another place as the default (is_default)."""
+    """Where new files of this kind go: ComfyUI's first folder for it, which is the one that
+    extra_model_paths.yaml names as the default (is_default), if any. ComfyUI itself still lists the
+    old "unet" folder before "diffusion_models"; new files go in the new one."""
     main = os.path.realpath(folder_paths.models_dir)
     first = os.path.realpath(folder_paths.get_folder_paths(kind)[0])
-    inside = first == main or first.startswith(main + os.sep)
-    return os.path.join(main, kind) if inside else first
+    old = kind == "diffusion_models" and first == os.path.realpath(os.path.join(main, "unet"))
+    return os.path.join(main, kind) if old else first
 
 
 def destination(directory, filename):
@@ -67,8 +68,9 @@ def destination(directory, filename):
     if os.path.commonpath([root, final]) != root or final == root:
         raise ValueError("The file would land outside the model folder.")
     for base in [root, *folder_paths.get_folder_paths(kind)]:
-        if os.path.isfile(os.path.join(base, *parts)):
-            return final, os.path.join(base, *parts)
+        there = os.path.join(base, *parts)
+        if os.path.isfile(there) and not worker.left_empty(there):
+            return final, there
     return final, None
 
 
