@@ -85,13 +85,18 @@ for _ in range(1200):
     if state(job)["received"] > 0 or state(job)["status"] in ("completed", "error"):
         break
     time.sleep(0.05)
-paused = control(job, "pause")
-time.sleep(4)
+paused, asked = control(job, "pause"), time.time()
 first = state(job)
-time.sleep(2)
+for _ in range(30):  # what was already received is still written to disk, which can take a few seconds
+    time.sleep(3)
+    last, first = first, state(job)
+    if first["received"] == last["received"]:
+        break
+settled = time.time() - asked
+time.sleep(5)
 check("a big download pauses part-way", paused and first["status"] == "paused" and 0 < first["received"] < first["total"]
       and state(job)["received"] == first["received"], state(job))
-print("     paused at", first["received"], "of", first["total"])
+print("     paused at", first["received"], "of", first["total"], f"after at most {settled:.0f} s")
 control(job, "resume")
 done = wait(job, "completed", "error")
 check("it resumes and finishes", done["status"] == "completed", done)
