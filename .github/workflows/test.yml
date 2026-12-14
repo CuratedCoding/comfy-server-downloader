@@ -1,0 +1,42 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Comfy-Org/ComfyUI
+          path: ComfyUI
+      - uses: actions/checkout@v7
+        with:
+          path: ComfyUI/custom_nodes/comfy-server-downloader
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install ComfyUI
+        working-directory: ComfyUI
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          else
+            pip install torch torchvision torchaudio
+          fi
+          pip install -r requirements.txt
+      - name: Test
+        working-directory: ComfyUI
+        run: |
+          python main.py --cpu --port 8188 > log.txt 2>&1 &
+          for i in $(seq 90); do curl -sf http://127.0.0.1:8188/system_stats > /dev/null && break; sleep 2; done
+          python custom_nodes/comfy-server-downloader/tests/smoke.py http://127.0.0.1:8188 models || { cat log.txt; exit 1; }

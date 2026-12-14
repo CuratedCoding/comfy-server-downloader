@@ -1,0 +1,466 @@
+"""Downloads ONE model file. Runs as its own process so ComfyUI stays responsive.
+
+Input : first line on stdin = JSON settings (includes the token, so it never shows in a process list).
+        A later line "pause", or stdin closing, stops the download and keeps the partial file.
+Output: JSON lines on stdout.
+Files : <name>.dlpart (data) and <name>.dlpart.json (how far each piece got).
+"""
+import asyncio
+import collections
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urljoin, urlsplit
+
+import aiohttp
+from aiohttp.abc import AbstractResolver
+from aiohttp.resolver import ThreadedResolver
+
+PART = ".dlpart"
+META = ".dlpart.json"
+MIB = 1024 * 1024
+SPLIT_FROM = 64 * MIB
+MAX_PIECES = 8
+RESERVE = 512 * MIB
+MAX_TRIES = 5
+IDLE_SECONDS = 60
+SOURCES = {"huggingface.co", "civitai.com", "civitai.red"}
+HF = "huggingface.co"
+EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pth", ".pt")
+
+
+flush = getattr(os, "fdatasync", os.fsync)  # macOS has no fdatasync
+
+
+class Stop(Exception):
+    """A final failure. keep=False also throws the partial file away."""
+
+    def __init__(self, message, keep=True, repo=None):
+        super().__init__(message)
+        self.keep, self.repo = keep, repo
+
+
+class Retry(Exception):
+    def __init__(self, message, wait=None):
+        super().__init__(message)
+        self.wait = wait
+
+
+def _split(url):
+    try:
+        u = urlsplit(url)
+        if u.scheme != "https" or u.username or u.password or u.port not in (None, 443) or not u.hostname:
+            return None
+        return u
+    except ValueError:
+        return None
+
+
+def source_allowed(url):
+    u = _split(url)
+    return bool(u) and u.hostname.lower() in SOURCES
+
+
+def hop_allowed(url):
+    """Redirect targets: https and a real host name, never a bare address."""
+    u = _split(url)
+    if not u or "." not in u.hostname:
+        return False
+    try:
+        ipaddress.ip_address(u.hostname)
+        return False
+    except ValueError:
+        return True
+
+
+class PublicResolver(AbstractResolver):
+    """Refuses names that lead to private or internal addresses."""
+
+    def __init__(self):
+        self._inner = ThreadedResolver()
+
+    async def resolve(self, host, port=0, family=0):
+        found = await self._inner.resolve(host, port, family)
+        good = [r for r in found if ipaddress.ip_address(r["host"]).is_global]
+        if not good:
+            raise OSError(f"{host} does not lead to a public address")
+        return good
+
+    async def close(self):
+        await self._inner.close()
+
+
+def new_session():
+    return aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(resolver=PublicResolver(), limit=0),
+        timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=IDLE_SECONDS),
+        auto_decompress=False,
+    )
+
+
+def headers_for(url, token, extra=None):
+    h = {"User-Agent": "comfyui-model-downloader", "Accept-Encoding": "identity", **(extra or {})}
+    if token and urlsplit(url).hostname == HF:
+        h["Authorization"] = f"Bearer {token}"
+    return h
+
+
+def repo_page(url):
+    u = _split(url)
+    seg = [s for s in u.path.split("/") if s] if u else []
+    if u and u.hostname == HF and len(seg) >= 3 and seg[2] in ("resolve", "blob"):
+        return f"https://{HF}/{seg[0]}/{seg[1]}"
+    return None
+
+
+def is_gated(status, headers):
+    return status in (401, 403, 451) and headers.get("x-error-code") == "GatedRepo"
+
+
+def refusal(url, status, headers):
+    if is_gated(status, headers):
+        return "This model needs your approval on Hugging Face first."
+    if urlsplit(url).hostname == HF and status == 401:
+        return "Hugging Face refused: the file does not exist, is private, or the access token is not valid."
+    if status in (401, 403):
+        return f"The site refused the download (HTTP {status}). It may need a sign-in."
+    if status == 404:
+        return "The file is no longer at this link (HTTP 404)."
+    return f"Download failed (HTTP {status})."
+
+
+def retry_after(headers):
+    v = (headers.get("retry-after") or "").strip()
+    return min(int(v), 60) if v.isdigit() else None
+
+
+async def check_access(session, url, token):
+    """Quick look without downloading: {'gated': bool, 'repo': page, 'size': bytes or None}."""
+    repo, here = repo_page(url), url
+    for _ in range(6):
+        async with session.head(here, headers=headers_for(here, token), allow_redirects=False) as r:
+            if is_gated(r.status, r.headers):
+                return {"gated": True, "repo": repo, "size": None}
+            size = r.headers.get("x-linked-size") or (r.headers.get("content-length") if r.status == 200 else None)
+            if size and size.isdigit():
+                return {"gated": False, "repo": repo, "size": int(size)}
+            nxt = urljoin(here, r.headers.get("location", "")) if r.status in (301, 302, 303, 307, 308) else None
+        if not nxt or not source_allowed(nxt):
+            break
+        here = nxt
+    return {"gated": False, "repo": repo, "size": None}
+
+
+async def listed_size(session, url, token):
+    """Size from the public file list; works before a model is approved."""
+    seg = [s for s in urlsplit(url).path.split("/") if s]
+    if len(seg) < 5 or seg[2] != "resolve":
+        return None
+    folder = "/".join(seg[4:-1])
+    api = f"https://{HF}/api/models/{seg[0]}/{seg[1]}/tree/{seg[3]}" + (f"/{folder}" if folder else "")
+    async with session.get(api, headers=headers_for(api, token)) as r:
+        if r.status != 200:
+            return None
+        for f in json.loads(await r.read()):
+            if f.get("path") == "/".join(seg[4:]):
+                return f.get("size")
+    return None
+
+
+async def locate(session, url, token):
+    """Follow redirects one by one, checking each; learn size, identity and checksum."""
+    here, sha = url, None
+    for _ in range(10):
+        async with session.get(here, headers=headers_for(here, token, {"Range": "bytes=0-0"}), allow_redirects=False) as r:
+            m = re.fullmatch(r'(?:W/)?"?([0-9a-f]{64})"?', r.headers.get("x-linked-etag", ""))
+            if m and urlsplit(here).hostname == HF:
+                sha = m.group(1)
+            if r.status in (301, 302, 303, 307, 308):
+                nxt = urljoin(here, r.headers.get("location", ""))
+                if not hop_allowed(nxt):
+                    raise Stop("The site redirected to an address that is not allowed.")
+                here = nxt
+                continue
+            if r.status in (429, 500, 502, 503, 504):
+                raise Retry(f"The site is busy (HTTP {r.status}).", retry_after(r.headers))
+            if r.status not in (200, 206):
+                raise Stop(refusal(here, r.status, r.headers), repo=repo_page(url) if is_gated(r.status, r.headers) else None)
+            if r.content_type in ("text/html", "application/xhtml+xml"):
+                raise Stop("The site sent a web page instead of the model. It may need a sign-in.")
+            etag = r.headers.get("etag")
+            etag = None if not etag or etag.startswith("W/") else etag
+            if r.status == 206:
+                m = re.fullmatch(r"bytes 0-0/(\d+)", r.headers.get("content-range", ""))
+                if not m:
+                    raise Stop("The site gave an unreadable answer about the file size.")
+                return {"at": here, "total": int(m.group(1)), "ranges": True, "etag": etag, "sha": sha}
+            size = r.headers.get("content-length", "")
+            if not size.isdigit() or int(size) <= 0:
+                raise Stop("The site did not say how big the file is, so it cannot be checked.")
+            return {"at": here, "total": int(size), "ranges": False, "etag": etag, "sha": sha}
+    raise Stop("The site redirected too many times.")
+
+
+def read_meta(final):
+    try:
+        with open(final + META, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_meta(final, meta):
+    tmp = final + META + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, final + META)
+
+
+def remove_partial(final):
+    for suffix in (PART, META, META + ".tmp"):
+        try:
+            os.unlink(final + suffix)
+        except FileNotFoundError:
+            pass
+
+
+def put_in_place(part, final):
+    """Give the finished file its real name without ever replacing a file that is already there."""
+    try:
+        os.link(part, final)
+    except FileExistsError:
+        raise
+    except OSError:  # this drive has no hard links (exFAT, some network drives)
+        os.close(os.open(final, os.O_CREAT | os.O_EXCL))  # claims the name, or fails if it is taken
+        try:
+            os.replace(part, final)
+        except OSError:
+            os.unlink(final)
+            raise
+
+
+def plan(total, ranges):
+    n = 1 if not ranges or total < SPLIT_FROM else MAX_PIECES
+    step = total // n
+    return [{"start": i * step, "end": total - 1 if i == n - 1 else (i + 1) * step - 1, "done": 0} for i in range(n)]
+
+
+class Download:
+    def __init__(self, cfg, emit):
+        self.url, self.final, self.token = cfg["url"], cfg["final"], cfg.get("token")
+        self.base = {k: cfg.get(k) for k in ("id", "url", "filename", "directory")}
+        self.emit = emit
+        self.pieces, self.fd, self.where, self.stamp = [], None, None, 0
+        self.relocating = asyncio.Lock()
+        self.reporting = asyncio.Event()  # set = stop reporting
+        self.finished = False
+
+    def received(self):
+        return sum(p["done"] for p in self.pieces)
+
+    def save(self):
+        write_meta(self.final, {**self.base, "total": self.where["total"], "etag": self.where["etag"],
+                                "sha": self.where["sha"], "pieces": [dict(p) for p in self.pieces]})
+
+    def open_partial(self):
+        part, w, old = self.final + PART, self.where, read_meta(self.final)
+        same = (old and w["ranges"] and old.get("url") == self.url and old.get("total") == w["total"]
+                and ((w["sha"] and old.get("sha") == w["sha"]) or (w["etag"] and old.get("etag") == w["etag"]))
+                and old.get("pieces") and os.path.exists(part) and os.path.getsize(part) == w["total"])
+        self.pieces = old["pieces"] if same else plan(w["total"], w["ranges"])
+        have = min(os.stat(part).st_blocks * 512, w["total"]) if same else 0
+        disk = os.statvfs(os.path.dirname(self.final))
+        short = w["total"] - have + RESERVE - disk.f_bavail * disk.f_frsize
+        if short > 0:
+            raise Stop(f"Not enough disk space: free up {short / 1e9:.1f} GB, then try again.")
+        self.fd = os.open(part, os.O_RDWR | os.O_CREAT | (0 if same else os.O_TRUNC), 0o644)
+        if not same:
+            os.ftruncate(self.fd, w["total"])
+        self.save()
+
+    async def relocate(self, session, seen):
+        """Site links expire; ask for a fresh one, once for all pieces."""
+        async with self.relocating:
+            if self.stamp != seen:
+                return
+            new = await locate(session, self.url, self.token)
+            if new["total"] != self.where["total"] or (self.where["sha"] and new["sha"] != self.where["sha"]):
+                raise Stop("The file changed on the site during the download. Start it again.", keep=False)
+            self.where = {**new, "sha": self.where["sha"]}
+            self.stamp += 1
+
+    async def fetch_piece(self, session, p):
+        seen, first, last = self.stamp, p["start"] + p["done"], p["end"]
+        extra = {"Range": f"bytes={first}-{last}"} if self.where["ranges"] else {}
+        async with session.get(self.where["at"], headers=headers_for(self.where["at"], self.token, extra), allow_redirects=False) as r:
+            if r.status in (429, 500, 502, 503, 504):
+                raise Retry(f"The site is busy (HTTP {r.status}).", retry_after(r.headers))
+            if self.where["ranges"]:
+                if r.status in (301, 302, 303, 307, 308, 401, 403, 404, 410):
+                    await self.relocate(session, seen)
+                    raise Retry(f"The download link expired (HTTP {r.status}).")
+                if r.status != 206 or r.headers.get("content-range") != f"bytes {first}-{last}/{self.where['total']}":
+                    raise Retry("The site sent the wrong part of the file.")
+            elif r.status != 200:
+                raise Retry(f"Download failed (HTTP {r.status}).")
+            buf = bytearray()
+            async for chunk in r.content.iter_any():
+                buf += chunk
+                if p["start"] + p["done"] + len(buf) > last + 1:
+                    raise Retry("The site sent more data than expected.")
+                if len(buf) >= 2 * MIB:
+                    await self.put(p, bytes(buf))
+                    buf.clear()
+            if buf:
+                await self.put(p, bytes(buf))
+        if p["start"] + p["done"] != last + 1:
+            raise Retry("The connection closed early.")
+
+    async def put(self, p, data):
+        at = p["start"] + p["done"]
+
+        def write():
+            view, off = memoryview(data), 0
+            while off < len(data):
+                off += os.pwrite(self.fd, view[off:], at + off)
+        await asyncio.to_thread(write)
+        p["done"] += len(data)
+
+    async def run_piece(self, session, p):
+        fails = 0
+        while p["start"] + p["done"] <= p["end"]:
+            before = p["done"]
+            try:
+                await self.fetch_piece(session, p)
+                continue
+            except (Retry, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                error = e
+            except OSError as e:
+                raise Stop(f"Could not write the file: {e.strerror or e}")
+            if self.where["ranges"] and p["done"] > before:
+                fails = 0
+            fails += 1
+            if not self.where["ranges"]:
+                p["done"] = 0  # this site cannot continue a file, only start again
+            if fails >= MAX_TRIES:
+                raise Stop(str(error) or "The connection stalled.")
+            await asyncio.sleep(getattr(error, "wait", None) or 2 ** (fails - 1))
+
+    async def report(self):
+        seen, saved = collections.deque(), time.monotonic()
+        while not self.reporting.is_set():
+            now, got = time.monotonic(), self.received()
+            seen.append((now, got))
+            while now - seen[0][0] > 6:
+                seen.popleft()
+            span = now - seen[0][0]
+            self.emit(t="progress", received=got, total=self.where["total"],
+                      speed=max(0, (got - seen[0][1]) / span) if span >= 1 else None)
+            if now - saved >= 5:
+                saved = now
+                snap = [dict(p) for p in self.pieces]
+                await asyncio.to_thread(flush, self.fd)
+                await asyncio.to_thread(write_meta, self.final, {
+                    **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
+            try:
+                await asyncio.wait_for(self.reporting.wait(), 0.5)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self):
+        os.makedirs(os.path.dirname(self.final), exist_ok=True)
+        async with new_session() as session:
+            for attempt in range(MAX_TRIES):
+                try:
+                    self.where = await locate(session, self.url, self.token)
+                    break
+                except (Retry, aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+                    if attempt == MAX_TRIES - 1:
+                        raise Stop(f"Could not reach the site: {e or 'no answer'}")
+                    await asyncio.sleep(getattr(e, "wait", None) or 2 ** attempt)
+            self.open_partial()
+            reporter = asyncio.create_task(self.report())
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for p in self.pieces:
+                        group.create_task(self.run_piece(session, p))
+            except BaseExceptionGroup as many:
+                raise many.exceptions[0] from None
+            finally:
+                self.reporting.set()  # let it end by itself, so no late save follows the final one
+                await asyncio.gather(reporter, return_exceptions=True)
+        await asyncio.to_thread(self.finish)
+
+    def finish(self):
+        part, total = self.final + PART, self.where["total"]
+        os.fsync(self.fd)
+        self.save()
+        self.emit(t="verify", received=total, total=total)
+        if os.path.getsize(part) != total:
+            raise Stop("The finished file has the wrong size.", keep=False)
+        if self.where["sha"]:
+            with open(part, "rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != self.where["sha"]:
+                    raise Stop("The finished file is damaged (checksum does not match). Try again.", keep=False)
+        try:
+            put_in_place(part, self.final)
+        except FileExistsError:
+            raise Stop("A file with this name appeared meanwhile. It was left alone.")
+        self.finished = True
+        remove_partial(self.final)
+
+    def close(self, keep):
+        if self.fd is not None:
+            if keep and self.where and os.path.exists(self.final + PART):
+                try:
+                    flush(self.fd)
+                    self.save()
+                except OSError:
+                    pass
+            os.close(self.fd)
+            self.fd = None
+        if not keep:
+            remove_partial(self.final)
+
+
+async def main():
+    def emit(**kw):
+        print(json.dumps(kw), flush=True)
+
+    loop = asyncio.get_running_loop()
+    stdin = asyncio.StreamReader()
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stdin), sys.stdin)
+    job = Download(json.loads(await stdin.readline()), emit)
+    work = asyncio.create_task(job.run())
+    asked = asyncio.create_task(stdin.readline())  # "pause", or b"" when ComfyUI goes away
+    await asyncio.wait({work, asked}, return_when=asyncio.FIRST_COMPLETED)
+    keep, end = True, {"outcome": "paused"}
+    if not work.done():
+        work.cancel()
+    try:
+        await work
+        end = {"outcome": "completed"}
+    except asyncio.CancelledError:
+        pass
+    except Stop as e:
+        keep, end = e.keep, {"outcome": "error", "error": str(e), "repo": e.repo}
+    except Exception as e:  # noqa: BLE001 - report anything unexpected instead of vanishing
+        end = {"outcome": "error", "error": f"{type(e).__name__}: {e}", "repo": None}
+    await loop.shutdown_default_executor()  # let the last disk writes finish
+    if job.finished:  # it was saved just as a stop came in
+        end = {"outcome": "completed"}
+    else:
+        job.close(keep)
+    emit(t="end", received=job.received(), **end)
+    os._exit(0)  # stdin may still be open
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
