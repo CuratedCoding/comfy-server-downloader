@@ -484,6 +484,45 @@ class Drive(Base):
         self.assertTrue(stop.keep)
         self.assertTrue(os.path.exists(self.final + worker.PART))
 
+    def test_stops_on_a_full_drive_even_when_progress_cannot_be_saved(self):
+        real = worker.shutil.disk_usage
+        self.allow_local()
+        saves = []
+
+        def usage(path):
+            return types.SimpleNamespace(free=0 if saves[1:] else real(path).free)
+
+        def save(*args):
+            saves.append(1)  # the first save is at the start; from then on the drive is full
+            if len(saves) > 1:
+                raise OSError(28, "No space left on device")
+            return write(*args)
+        write = worker.write_meta
+        with mock.patch.object(worker.shutil, "disk_usage", usage), mock.patch.object(worker, "write_meta", save):
+            self.allow_local = lambda: self.swap("RESERVE", 1000)
+            _, stop, _ = self.fetch(8)
+        self.assertIn("almost full", str(stop))
+        self.assertTrue(stop.keep)
+        self.assertTrue(os.path.exists(self.final + worker.PART))
+        self.assertFalse(os.path.exists(self.final))
+
+    def test_drive_full_at_the_very_end(self):
+        """The last progress note cannot be saved: a clear message, and the download is kept to try again."""
+        real, saves = worker.write_meta, []
+
+        def save(*args):
+            saves.append(1)
+            if len(saves) > 1:
+                raise OSError(28, "No space left on device")
+            return real(*args)
+        with mock.patch.object(worker, "write_meta", save):
+            _, stop, _ = self.fetch(0)
+        self.assertIsNotNone(stop)
+        self.assertEqual(str(stop), "Could not write the file: No space left on device")
+        self.assertTrue(stop.keep)
+        self.assertTrue(os.path.exists(self.final + worker.PART))
+        self.assertFalse(os.path.exists(self.final))
+
     def test_space_is_shared_with_the_other_downloads(self):
         mib = worker.MIB
         other = os.path.join(self.folder, "other.safetensors")
@@ -527,6 +566,8 @@ class Drive(Base):
             began = time.monotonic()
             worker.set_size(f.fileno(), 3000 * worker.MIB)
             self.assertLess(time.monotonic() - began, 1)  # also: no waiting while it fills up with zeros
+            if worker.on_disk(path) >= 3000 * worker.MIB:
+                self.skipTest("this drive gives a file all its space at once (exFAT)")
             f.write(os.urandom(worker.MIB))
             f.flush()
             os.fsync(f.fileno())

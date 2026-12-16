@@ -559,10 +559,13 @@ class Download:
                 try:
                     await asyncio.to_thread(write_meta, self.final, {
                         **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
+                except OSError:
+                    pass  # busy for a moment; the next round tries again
+                try:  # also when the progress could not be saved: on a full drive it never can
                     if await asyncio.to_thread(self.free) < RESERVE // 2 and self.received() < self.where["total"]:
                         self.trouble = Stop("The drive is almost full. Free up some space, then click Download again.")
                 except OSError:
-                    pass  # busy for a moment; the next round tries again
+                    pass
             try:
                 await asyncio.wait_for(self.reporting.wait(), 0.5)
             except asyncio.TimeoutError:
@@ -611,7 +614,10 @@ class Download:
         if self.trouble:
             raise self.trouble
         self.sync(os.fsync)
-        self.save()
+        try:
+            self.save()
+        except OSError as e:  # the drive filled up after the last check; the data itself is safe
+            raise Stop(f"Could not write the file: {e.strerror or e}")
         self.emit(t="verify", received=total, total=total)
         if os.path.getsize(part) != total:
             raise Stop("The finished file has the wrong size.", keep=False)
