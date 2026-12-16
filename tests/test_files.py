@@ -525,6 +525,16 @@ class Drive(Base):
         self.assertTrue(os.path.exists(self.final + worker.PART))
         self.assertFalse(os.path.exists(self.final))
 
+    def test_drive_refuses_the_very_first_write(self):
+        """Space shown free, yet the first progress note cannot be written: a clear message, no raw error."""
+        def save(*args):
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(worker, "write_meta", save):
+            _, stop, _ = self.fetch(0)
+        self.assertIsNotNone(stop)
+        self.assertEqual(str(stop), "Could not write the file: No space left on device")
+        self.assertFalse(os.path.exists(self.final))
+
     def test_space_is_shared_with_the_other_downloads(self):
         mib = worker.MIB
         other = os.path.join(self.folder, "other.safetensors")

@@ -433,13 +433,16 @@ class Download:
         if short > 0:
             raise Stop(f"Not enough disk space{' for this and the other downloads' if others else ''}: "
                        f"free up {short / 1e9:.1f} GB, then try again.")
-        self.fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | (0 if same else os.O_TRUNC), 0o644)
-        if same:
-            self.pieces = old["pieces"]
-        else:
-            self.pieces = plan(w["total"], w["ranges"] and allow_gaps(self.fd))
-            set_size(self.fd, w["total"])
-        self.save()
+        try:  # a drive can refuse to write even with space shown free (a full or damaged file system)
+            self.fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | (0 if same else os.O_TRUNC), 0o644)
+            if same:
+                self.pieces = old["pieces"]
+            else:
+                self.pieces = plan(w["total"], w["ranges"] and allow_gaps(self.fd))
+                set_size(self.fd, w["total"])
+            self.save()
+        except OSError as e:
+            raise Stop(f"Could not write the file: {e.strerror or e}")
 
     def free(self):
         return shutil.disk_usage(os.path.dirname(self.final)).free
