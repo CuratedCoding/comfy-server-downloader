@@ -408,6 +408,7 @@ class Download:
         self.reporting = asyncio.Event()  # set = stop reporting
         self.finished = self.stopping = False
         self.trouble = None  # why writing has to stop
+        self.whole_at = None  # when the site last sent the whole file instead of a part (its stamp)
 
     def received(self):
         return sum(p["done"] for p in self.pieces)
@@ -496,8 +497,14 @@ class Download:
                 raise Retry(COMPRESSED)
             if self.changed(r.headers.get("etag")):  # also when the mark is missing
                 raise Stop(CHANGED, keep=False)
-            if ranges and whole:
-                raise OnlyWhole({**self.where, "ranges": False})
+            if ranges and whole:  # one odd answer must not cost the saved progress
+                if self.whole_at is not None and self.whole_at != seen:  # again, after asking the site afresh
+                    raise OnlyWhole({**self.where, "ranges": False})
+                self.whole_at = seen
+                await self.relocate(session, seen)  # also starts over in one go if the site now says no parts
+                raise Retry("The site sent the whole file instead of the part asked for.")
+            if part:
+                self.whole_at = None  # parts work again: a later odd answer gets its own second chance
             buf, began = bytearray(), p["done"]
             async for chunk in r.content.iter_any():
                 buf += chunk

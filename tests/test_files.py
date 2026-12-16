@@ -708,6 +708,65 @@ class WrongAnswers(Base):
         self.assertFalse(os.path.exists(self.final))
         self.assertEqual(len(self.asked), 1 + worker.MAX_TRIES)
 
+    def resume_half(self, script):
+        """Half of 4 MiB is saved; then the site answers each real request as `script` says, and parts after that."""
+        data, half, real = os.urandom(4 * worker.MIB), 2 * worker.MIB, iter(script)
+        self.swap("SPLIT_FROM", len(data) + 1)
+
+        async def answer(request):
+            r = request.headers.get("Range")
+            self.asked.append(r)
+            if r == "bytes=0-0":
+                return web.Response(status=206, body=data[:1], headers={"ETag": '"v1"', "Content-Range": f"bytes 0-0/{len(data)}"})
+            how = next(real, "part") if r else "whole"  # a request for the whole file gets it
+            if how == "whole":  # the whole file, without a length
+                reply = web.StreamResponse(status=200, headers={"ETag": '"v1"'})
+                reply.enable_chunked_encoding()
+                await reply.prepare(request)
+                await reply.write(data)
+                return reply
+            if how == "expired":
+                return web.Response(status=403)
+            a, b = map(int, r[6:].split("-"))
+            head = {"ETag": '"v1"', "Content-Range": f"bytes {a}-{b}/{len(data)}"}
+            if how == "part":
+                return web.Response(status=206, body=data[a:b + 1], headers=head)
+            reply = web.StreamResponse(status=206, headers={**head, "Content-Length": str(b - a + 1)})  # "half a part"
+            await reply.prepare(request)
+            await reply.write(data[a:a + worker.MIB])
+            await pause(0.05)
+            request.transport.close()
+            return reply
+
+        async def go():
+            runner = await self.serve(x=answer)
+            with open(self.final + worker.PART, "wb") as f:
+                f.write(data[:half] + bytes(len(data) - half))
+            worker.write_meta(self.final, {"id": "1", "url": self.address, "filename": "x.safetensors", "directory": "checkpoints",
+                                           "total": len(data), "etag": '"v1"', "sha": None,
+                                           "pieces": [{"start": 0, "end": len(data) - 1, "done": half}]})
+            try:
+                await self.download().run()
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            asyncio.run(go())
+        with open(self.final, "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertNotIn(None, self.asked)  # never started over with the whole file
+        return half, len(data)
+
+    def test_one_whole_file_answer_keeps_the_saved_progress(self):
+        """The site once sends the whole file instead of the rest: the rest is asked for again."""
+        half, total = self.resume_half(["whole"])
+        rest = f"bytes={half}-{total - 1}"
+        self.assertEqual(self.asked, ["bytes=0-0", rest, "bytes=0-0", rest])
+
+    def test_a_later_odd_answer_gets_its_own_second_chance(self):
+        """Parts worked in between (and the link was renewed): another odd answer is not taken as 'no parts any more'."""
+        self.resume_half(["whole", "half a part", "expired", "whole"])
+        self.assertEqual(self.asked.count("bytes=0-0"), 4)  # the start, and a fresh look after each odd answer
+
     def test_a_drive_problem_is_not_hidden_by_a_busy_site(self):
         async def answer(request):
             return self.probe_or(request) or web.Response(status=503)
