@@ -12,6 +12,8 @@ from unittest import mock
 from aiohttp import web
 from aiohttp.resolver import ThreadedResolver
 
+pause = asyncio.sleep  # the real one, also while worker's is replaced
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 folder_paths = types.ModuleType("folder_paths")  # a small stand-in for ComfyUI's own module
 folder_paths.map_legacy = lambda name: {"unet": "diffusion_models", "clip": "text_encoders"}.get(name, name)
@@ -610,6 +612,98 @@ class Drive(Base):
                 self.assertEqual(f.read(), content)
             self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
             os.unlink(self.final)
+
+
+class WrongAnswers(Base):
+    """Answers that look right at first. Nothing here gives a checksum, as on Civitai."""
+
+    def setUp(self):
+        super().setUp()
+        self.allow_local()
+        self.data, self.asked = os.urandom(2 * worker.MIB), []  # exactly one write
+        self.swap("SPLIT_FROM", len(self.data) + 1)  # one part, so one answer holds all of it
+
+        async def soon(seconds, *_):
+            await pause(min(seconds, 0.01))
+        self.swap_sleep = mock.patch.object(worker.asyncio, "sleep", soon)
+
+    def outcome(self, answer, trouble=None):
+        async def go():
+            runner = await self.serve(x=answer)
+            job = self.download()
+            if trouble:  # what the disk check finds once the download has begun
+                start = job.open_partial
+
+                def begun():
+                    start()
+                    job.trouble = worker.Stop(trouble)
+                job.open_partial = begun
+            try:
+                await job.run()
+                with open(self.final, "rb") as f:
+                    return "saved " + ("the file" if f.read() == self.data else "something else")
+            except worker.Stop as e:
+                job.close(e.keep)
+                return str(e)
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            return asyncio.run(go())
+
+    def probe_or(self, request):
+        """The answer to the one-byte question, or None for a real request."""
+        self.asked.append(request.headers.get("Range"))
+        if request.headers.get("Range") == "bytes=0-0":
+            return web.Response(status=206, body=self.data[:1], headers={
+                "ETag": '"v1"', "Content-Range": f"bytes 0-0/{len(self.data)}"})
+        return None
+
+    def test_an_error_message_with_a_length_is_never_saved(self):
+        for kind in ("application/json", "text/plain", "application/xml", "text/html"):
+            async def error(request):
+                self.asked.append(request.headers.get("Range"))
+                return web.Response(body=b'{"error": "try again later"}', content_type=kind)
+            self.asked.clear()
+            got = self.outcome(error)
+            self.assertIn("web page" if kind == "text/html" else "error message", got, kind)
+            self.assertEqual(len(self.asked), 1, kind)  # known from the first answer: no download is tried
+            self.assertFalse(os.path.exists(self.final), kind)
+
+    def test_an_error_message_instead_of_the_file_is_never_saved(self):
+        """The first answer is right; later ones are error messages exactly as long as a part or the file."""
+        for status in (206, 200):
+            async def answer(request):
+                head = {"ETag": '"v1"'}
+                if status == 206:
+                    head["Content-Range"] = f"bytes 0-{len(self.data) - 1}/{len(self.data)}"
+                return self.probe_or(request) or web.Response(
+                    status=status, body=b"x" * len(self.data), content_type="application/json", headers=head)
+            self.assertNotIn("saved", self.outcome(answer), status)
+            self.assertFalse(os.path.exists(self.final), status)
+
+    def test_a_part_that_turns_out_too_long_never_counts(self):
+        """The wrong bytes are all written before the extra ones arrive."""
+        async def answer(request):
+            if probe := self.probe_or(request):
+                return probe
+            a, b = map(int, request.headers["Range"][6:].split("-"))
+            reply = web.StreamResponse(status=206, headers={"ETag": '"v1"', "Content-Range": f"bytes {a}-{b}/{len(self.data)}"})
+            reply.enable_chunked_encoding()
+            await reply.prepare(request)
+            await reply.write(os.urandom(b - a + 1))
+            await pause(0.05)
+            await reply.write(b"extra")
+            return reply
+        self.assertEqual(self.outcome(answer), "The site sent more data than expected.")
+        self.assertFalse(os.path.exists(self.final))
+        self.assertEqual(len(self.asked), 1 + worker.MAX_TRIES)
+
+    def test_a_drive_problem_is_not_hidden_by_a_busy_site(self):
+        async def answer(request):
+            return self.probe_or(request) or web.Response(status=503)
+        full = "The drive is almost full. Free up some space, then click Download again."
+        self.assertEqual(self.outcome(answer, trouble=full), full)
+        self.assertEqual(self.asked, ["bytes=0-0"])  # no request after the problem was found
 
 
 class Leftovers(Base):

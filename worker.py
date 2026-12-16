@@ -298,6 +298,8 @@ async def locate(session, url, token):
                 raise Stop("The site sent a web page instead of the model. It may need a sign-in.")
             if is_compressed(r.headers):
                 raise Stop(COMPRESSED)
+            if is_text(r.content_type):  # a model is never sent as text, JSON or XML, whatever its length
+                raise Stop("The site sent an error message instead of the model. Try again later.")
             etag = r.headers.get("etag")
             etag = None if not etag or etag.startswith("W/") else etag
             if r.status == 206:
@@ -482,8 +484,9 @@ class Download:
             # or the whole file, it is not compressed, and it is still the same file.
             total, ranges = self.where["total"], self.where["ranges"]
             size_fits = r.content_length == total or (r.content_length is None and not is_text(r.content_type))
-            whole = r.status == 200 and size_fits and r.content_type not in WEB_PAGE
-            part = ranges and r.status == 206 and r.headers.get("content-range") == f"bytes {first}-{last}/{total}"
+            text = is_text(r.content_type) or r.content_type in WEB_PAGE  # an error message, whatever its length
+            whole = r.status == 200 and size_fits and not text
+            part = ranges and r.status == 206 and r.headers.get("content-range") == f"bytes {first}-{last}/{total}" and not text
             if not whole and not part:
                 raise Retry(f"The site sent something other than the file (HTTP {r.status}).")
             if is_compressed(r.headers):
@@ -492,10 +495,11 @@ class Download:
                 raise Stop(CHANGED, keep=False)
             if ranges and whole:
                 raise OnlyWhole({**self.where, "ranges": False})
-            buf = bytearray()
+            buf, began = bytearray(), p["done"]
             async for chunk in r.content.iter_any():
                 buf += chunk
                 if p["start"] + p["done"] + len(buf) > last + 1:
+                    p["done"] = began  # nothing of a wrong answer counts, also what was already written
                     raise Retry("The site sent more data than expected.")
                 if len(buf) >= 2 * MIB:
                     await self.put(p, bytes(buf))
@@ -525,6 +529,8 @@ class Download:
     async def run_piece(self, session, p):
         fails = 0
         while p["start"] + p["done"] <= p["end"]:
+            if self.trouble:  # a drive problem found meanwhile ends this before another request
+                raise self.trouble
             before = p["done"]
             try:
                 await self.fetch_piece(session, p)
