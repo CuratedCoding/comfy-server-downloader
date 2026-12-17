@@ -1,0 +1,18 @@
+[project]
+name = "comfy-server-downloader"
+version = "1.0.5"
+description = "The Download buttons for missing models save on the machine that runs Comfy Server, not on the computer you browse from. With pause, resume, checksum checks and clear messages when a drive fills up."
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Repository = "https://github.com/CuratedCoding/comfy-server-downloader"
+"Bug Tracker" = "https://github.com/CuratedCoding/comfy-server-downloader/issues"
+
+[tool.comfy]
+PublisherId = "curatedcoding"
+DisplayName = "Curated's Comfy Server Downloader"
