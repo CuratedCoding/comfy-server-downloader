@@ -43,7 +43,7 @@ class Site:
     def __init__(self, identity, before, after, changed=False, switch="connection drops", odd=None, times=1):
         self.identity, self.before, self.after, self.switch = identity, before, after, switch
         self.new, self.switched, self.reached, self.answers = "B" if changed else "A", False, asyncio.Event(), 0
-        self.odd, self.times = odd, times
+        self.odd, self.times, self.switching = odd, times, 0  # first answers being sent
 
     async def __aenter__(self):
         app = web.Application()
@@ -60,6 +60,8 @@ class Site:
         await self.runner.cleanup()
 
     async def link(self, _request):
+        while self.switching and not self.switched:  # never hand out a link in the moment it expires
+            await pause(0.01)
         headers = {"Location": f"/file?new={int(self.switched)}"}
         if self.identity == "checksum":
             headers["x-linked-etag"] = f'"{SHA[self.new if self.switched else "A"]}"'
@@ -91,13 +93,17 @@ class Site:
         if not sends.endswith("no size"):
             headers["Content-Length"] = str(len(body))
         answer = web.StreamResponse(status=status, headers=headers)
-        await answer.prepare(request)
-        await answer.write(body[:len(body) * 2 // 3])
-        await pause(0.04)
-        self.reached.set()
-        if self.switch == "pause and resume":
-            await pause(1)
-        self.switched = True
+        self.switching += 1
+        try:
+            await answer.prepare(request)
+            await answer.write(body[:len(body) * 2 // 3])
+            await pause(0.04)
+            self.reached.set()
+            if self.switch == "pause and resume":
+                await pause(1)
+            self.switched = True
+        finally:
+            self.switching -= 1
         if request.transport:
             request.transport.close()
         return answer
