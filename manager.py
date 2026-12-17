@@ -78,19 +78,19 @@ def destination(directory, filename):
 
 def finished_copy(existing, part):
     """True when the file under the real name is this download, finished: the same file (or the partial one
-    is gone, renamed into place), or a copy of it. Its first and last MiB are enough to tell, also for 20 GB."""
+    is gone, renamed into place), or an exact copy of it. Anything less certain leaves the download alone.
+    Only a file of exactly the same size is read, and then all of it: equal ends do not make the same model."""
     if not os.path.exists(part) or os.path.samefile(existing, part):
         return True
-    size = os.path.getsize(part)
-    if os.path.getsize(existing) != size:
+    if os.path.getsize(existing) != os.path.getsize(part):
         return False
     with open(existing, "rb") as a, open(part, "rb") as b:
-        for at in (0, max(0, size - worker.MIB)):
-            a.seek(at)
-            b.seek(at)
-            if a.read(worker.MIB) != b.read(worker.MIB):
+        while True:
+            x, y = a.read(8 * worker.MIB), b.read(8 * worker.MIB)
+            if x != y:
                 return False
-    return True
+            if not x:
+                return True
 
 
 class Manager:

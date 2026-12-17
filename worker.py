@@ -416,6 +416,30 @@ class Download:
     def received(self):
         return sum(p["done"] for p in self.pieces)
 
+    async def save_progress(self):
+        """Save the progress in a thread, one save at a time, the count taken once it is this save's turn.
+        The turn is only given up once the disk write has ended, also when this is canceled: a write still
+        going on could otherwise land after a newer one."""
+        async with self.saving:
+            snap = [dict(p) for p in self.pieces]
+
+            def checkpoint():
+                self.sync(flush)  # the data first, so the saved count never runs ahead of it
+                write_meta(self.final, {**self.base, "total": self.where["total"], "etag": self.where["etag"],
+                                        "sha": self.where["sha"], "pieces": snap})
+            writing = asyncio.ensure_future(asyncio.to_thread(checkpoint))
+            canceled = False
+            while not writing.done():
+                try:
+                    await asyncio.shield(writing)
+                except asyncio.CancelledError:
+                    canceled = True  # wait on, then pass the cancel along
+                except Exception:  # noqa: BLE001 - its own error is raised below
+                    pass
+            if canceled:
+                raise asyncio.CancelledError
+            writing.result()
+
     def save(self):
         write_meta(self.final, {**self.base, "total": self.where["total"], "etag": self.where["etag"],
                                 "sha": self.where["sha"], "pieces": [dict(p) for p in self.pieces]})
@@ -521,11 +545,10 @@ class Download:
                 if p["start"] + p["done"] + len(buf) > last + 1:
                     if p["done"] != began:  # nothing of a wrong answer counts, also what was already written
                         p["done"] = began
-                        async with self.saving:  # a save from meanwhile may hold the wrong count: replace it now
-                            try:
-                                await asyncio.to_thread(self.save)
-                            except OSError:
-                                pass  # the next regular save tries again
+                        try:  # a save from meanwhile may hold the wrong count: replace it now
+                            await self.save_progress()
+                        except OSError:
+                            pass  # the next regular save tries again
                     raise Retry("The site sent more data than expected.")
                 # The block that completes the part waits until the answer has ended cleanly: an answer that
                 # breaks off at the very end (or a pause right then) must not leave the part counted as done.
@@ -590,14 +613,10 @@ class Download:
                       speed=max(0, (got - seen[0][1]) / span) if span >= 1 else None)
             if now - saved >= 5:
                 saved = now
-                async with self.saving:
-                    snap = [dict(p) for p in self.pieces]
-                    await asyncio.to_thread(self.sync, flush)
-                    try:
-                        await asyncio.to_thread(write_meta, self.final, {
-                            **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
-                    except OSError:
-                        pass  # busy for a moment; the next round tries again
+                try:
+                    await self.save_progress()
+                except OSError:
+                    pass  # busy for a moment; the next round tries again
                 try:  # also when the progress could not be saved: on a full drive it never can
                     if await asyncio.to_thread(self.free) < RESERVE // 2 and self.received() < self.where["total"]:
                         self.trouble = Stop(ALMOST_FULL)

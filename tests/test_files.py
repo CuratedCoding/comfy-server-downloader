@@ -672,6 +672,57 @@ class Drive(Base):
         self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
 
 
+    def test_another_model_with_the_same_size_and_ends_is_left_alone(self):
+        """Equal size, first and last MiB, but different inside: not this download, so it stays paused."""
+        ends = os.urandom(worker.MIB)
+        with open(self.final + worker.PART, "wb") as f:
+            f.write(ends + b"ours" + ends)
+        job = self.job()
+        job.where["total"] = 2 * worker.MIB + 4
+        job.pieces = [{"start": 0, "end": 2 * worker.MIB + 3, "done": 2 * worker.MIB + 4}]
+        job.save()
+        with open(self.final, "wb") as f:
+            f.write(ends + b"them" + ends)
+        self.assertEqual([j["status"] for j in manager.Manager().jobs.values()], ["paused"])
+        self.assertTrue(os.path.exists(self.final + worker.PART))
+        with open(self.final, "wb") as f:  # and an exact copy is still tidied
+            f.write(ends + b"ours" + ends)
+        self.assertEqual(manager.Manager().jobs, {})
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+
+    def test_a_canceled_save_keeps_its_turn_until_the_write_has_ended(self):
+        """A save canceled while its disk write goes on must not let a newer save land first."""
+        import threading
+        with open(self.final + worker.PART, "wb") as f:
+            f.write(b"data")
+        job = self.job()
+        job.fd = os.open(self.final + worker.PART, os.O_RDWR)
+        self.addCleanup(os.close, job.fd)
+        job.pieces = [{"start": 0, "end": 3, "done": 1}]
+        started, release, real = threading.Event(), threading.Event(), worker.write_meta
+
+        def slow(final, meta):
+            if meta["pieces"][0]["done"] == 1:  # the older save takes its time
+                started.set()
+                release.wait(5)
+            real(final, meta)
+
+        async def go():
+            older = asyncio.create_task(job.save_progress())
+            await asyncio.to_thread(started.wait, 5)
+            older.cancel()
+            await pause(0.05)
+            job.pieces[0]["done"] = 2
+            newer = asyncio.create_task(job.save_progress())
+            await pause(0.1)
+            release.set()
+            await asyncio.gather(older, newer, return_exceptions=True)
+            return older.cancelled()
+        with mock.patch.object(worker, "write_meta", slow):
+            self.assertTrue(asyncio.run(go()))
+        self.assertEqual(worker.read_meta(self.final)["pieces"][0]["done"], 2)
+
+
 class WrongAnswers(Base):
     """Answers that look right at first. Nothing here gives a checksum, as on Civitai."""
 
