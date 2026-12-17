@@ -36,6 +36,7 @@ SOURCES = {"huggingface.co", "civitai.com", "civitai.red"}
 HF = "huggingface.co"
 COMPRESSED = "The site only sends this file compressed, so it cannot be saved correctly."
 WEB_PAGE = ("text/html", "application/xhtml+xml")
+ALMOST_FULL = "The drive is almost full. Free up some space, then click Download again."
 EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pth", ".pt")
 
 
@@ -95,6 +96,7 @@ def on_disk(path):
         used = ctypes.WinDLL("kernel32", use_last_error=True).GetCompressedFileSizeW
         used.argtypes, used.restype = [wintypes.LPCWSTR, wintypes.LPDWORD], wintypes.DWORD
         high = wintypes.DWORD()
+        ctypes.set_last_error(0)  # 0xFFFFFFFF is also a real size; only a fresh error code means failure
         low = used(path, ctypes.byref(high))
         return 0 if low == 0xFFFFFFFF and ctypes.get_last_error() else (high.value << 32) + low
     except OSError:
@@ -408,7 +410,8 @@ class Download:
         self.reporting = asyncio.Event()  # set = stop reporting
         self.finished = self.stopping = False
         self.trouble = None  # why writing has to stop
-        self.whole_at = None  # when the site last sent the whole file instead of a part (its stamp)
+        self.whole_at = None  # the stamp of the fresh look taken after the site sent the whole file instead of a part
+        self.saving = asyncio.Lock()  # one progress save at a time, so an older snapshot never lands last
 
     def received(self):
         return sum(p["done"] for p in self.pieces)
@@ -465,7 +468,12 @@ class Download:
         async with self.relocating:
             if self.stamp != seen:
                 return
-            new = await locate(session, self.url, self.token)
+            try:
+                new = await locate(session, self.url, self.token)
+            except Stop as e:  # progress is kept anyway; the usual number of tries applies
+                if not e.keep:
+                    raise
+                raise Retry(str(e)) from None
             if (new["total"] != self.where["total"] or (self.where["sha"] and new["sha"] != self.where["sha"])
                     or self.changed(new["etag"])):
                 raise Stop(CHANGED, keep=False)
@@ -498,10 +506,12 @@ class Download:
             if self.changed(r.headers.get("etag")):  # also when the mark is missing
                 raise Stop(CHANGED, keep=False)
             if ranges and whole:  # one odd answer must not cost the saved progress
-                if self.whole_at is not None and self.whole_at != seen:  # again, after asking the site afresh
+                if self.whole_at is not None and seen >= self.whole_at:  # again, on a link checked after the last one
                     raise OnlyWhole({**self.where, "ranges": False})
-                self.whole_at = seen
-                await self.relocate(session, seen)  # also starts over in one go if the site now says no parts
+                # A fresh look now (unless another piece takes one meanwhile); an earlier one does not count.
+                # It also starts over in one go if the site now says it sends no parts.
+                await self.relocate(session, self.stamp)
+                self.whole_at = self.stamp
                 raise Retry("The site sent the whole file instead of the part asked for.")
             if part:
                 self.whole_at = None  # parts work again: a later odd answer gets its own second chance
@@ -509,7 +519,13 @@ class Download:
             async for chunk in r.content.iter_any():
                 buf += chunk
                 if p["start"] + p["done"] + len(buf) > last + 1:
-                    p["done"] = began  # nothing of a wrong answer counts, also what was already written
+                    if p["done"] != began:  # nothing of a wrong answer counts, also what was already written
+                        p["done"] = began
+                        async with self.saving:  # a save from meanwhile may hold the wrong count: replace it now
+                            try:
+                                await asyncio.to_thread(self.save)
+                            except OSError:
+                                pass  # the next regular save tries again
                     raise Retry("The site sent more data than expected.")
                 # The block that completes the part waits until the answer has ended cleanly: an answer that
                 # breaks off at the very end (or a pause right then) must not leave the part counted as done.
@@ -574,16 +590,17 @@ class Download:
                       speed=max(0, (got - seen[0][1]) / span) if span >= 1 else None)
             if now - saved >= 5:
                 saved = now
-                snap = [dict(p) for p in self.pieces]
-                await asyncio.to_thread(self.sync, flush)
-                try:
-                    await asyncio.to_thread(write_meta, self.final, {
-                        **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
-                except OSError:
-                    pass  # busy for a moment; the next round tries again
+                async with self.saving:
+                    snap = [dict(p) for p in self.pieces]
+                    await asyncio.to_thread(self.sync, flush)
+                    try:
+                        await asyncio.to_thread(write_meta, self.final, {
+                            **self.base, "total": self.where["total"], "etag": self.where["etag"], "sha": self.where["sha"], "pieces": snap})
+                    except OSError:
+                        pass  # busy for a moment; the next round tries again
                 try:  # also when the progress could not be saved: on a full drive it never can
                     if await asyncio.to_thread(self.free) < RESERVE // 2 and self.received() < self.where["total"]:
-                        self.trouble = Stop("The drive is almost full. Free up some space, then click Download again.")
+                        self.trouble = Stop(ALMOST_FULL)
                 except OSError:
                     pass
             try:
@@ -634,7 +651,8 @@ class Download:
 
     def finish(self):
         part, total = self.final + PART, self.where["total"]
-        if self.trouble:
+        # A low-space warning that came in while the last bytes were being written does not matter any more.
+        if self.trouble and not (str(self.trouble) == ALMOST_FULL and self.received() == total):
             raise self.trouble
         self.sync(os.fsync)
         try:
@@ -652,9 +670,9 @@ class Download:
         self.fd = None
         try:
             put_in_place(part, self.final)
-        except FileExistsError:
-            remove_parts(self.final)  # nothing could ever use it again
-            raise Stop("A file with this name appeared meanwhile. It was left alone, and this download was removed.")
+        except FileExistsError:  # whatever it is, it stays; so does the finished download, in case it is only a placeholder
+            raise Stop("A file with this name appeared meanwhile and was left alone. The download is kept: "
+                       "move or delete that file, then click Download again.")
         self.finished = True
         remove_partial(self.final)
 

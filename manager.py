@@ -76,6 +76,23 @@ def destination(directory, filename):
     return final, None
 
 
+def finished_copy(existing, part):
+    """True when the file under the real name is this download, finished: the same file (or the partial one
+    is gone, renamed into place), or a copy of it. Its first and last MiB are enough to tell, also for 20 GB."""
+    if not os.path.exists(part) or os.path.samefile(existing, part):
+        return True
+    size = os.path.getsize(part)
+    if os.path.getsize(existing) != size:
+        return False
+    with open(existing, "rb") as a, open(part, "rb") as b:
+        for at in (0, max(0, size - worker.MIB)):
+            a.seek(at)
+            b.seek(at)
+            if a.read(worker.MIB) != b.read(worker.MIB):
+                return False
+    return True
+
+
 class Manager:
     def __init__(self):
         self.jobs, self.seq, self.boot = {}, 0, uuid.uuid4().hex
@@ -111,12 +128,14 @@ class Manager:
             meta = worker.read_meta(final)
             try:
                 expected, existing = destination(meta["directory"], meta["filename"])
-                if (expected != os.path.realpath(final) or not worker.source_allowed(meta["url"])
-                        or not worker.usable(meta["pieces"], meta["total"])):
+                if expected != os.path.realpath(final) or not worker.source_allowed(meta["url"]):
                     continue
-                if existing and os.path.realpath(existing) == expected:
-                    worker.remove_parts(final)  # the file itself is there, so this can never be used again
+                if not worker.usable(meta["pieces"], meta["total"]):
+                    worker.remove_parts(final)  # its progress cannot be read, so it can only take space
                     continue
+                if existing and os.path.realpath(existing) == expected and finished_copy(existing, final + worker.PART):
+                    worker.remove_parts(final)  # the finished file is there, so this can never be used again
+                    continue  # (someone else's file there leaves the download paused, to finish once it is moved)
                 self.add(id=meta["id"], url=meta["url"], filename=meta["filename"], directory=meta["directory"],
                          final=final, status="paused", total=meta["total"],
                          received=sum(p["done"] for p in meta["pieces"]))

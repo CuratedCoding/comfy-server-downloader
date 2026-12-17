@@ -28,6 +28,15 @@ manager = importlib.import_module("ccsd.manager")
 URL = "https://civitai.com/api/download/models/1"
 
 
+async def Site_without_size(request, data):
+    """The whole file, without saying its size."""
+    reply = web.StreamResponse(status=200, headers={"ETag": '"v1"'})
+    reply.enable_chunked_encoding()
+    await reply.prepare(request)
+    await reply.write(data)
+    return reply
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -535,6 +544,21 @@ class Drive(Base):
         self.assertEqual(str(stop), "Could not write the file: No space left on device")
         self.assertFalse(os.path.exists(self.final))
 
+    def test_a_low_space_warning_after_the_last_byte_does_not_fail_a_finished_file(self):
+        self.interrupted()
+        os.unlink(self.final)
+        job = self.job()
+        job.open_partial()
+        job.trouble = worker.Stop(worker.ALMOST_FULL)  # came in while the last write was going
+        job.finish()
+        with open(self.final, "rb") as f:
+            self.assertEqual(f.read(), b"data")
+        job = self.job()  # but not when bytes are still missing
+        job.pieces = [{"start": 0, "end": 3, "done": 2}]
+        job.trouble = worker.Stop(worker.ALMOST_FULL)
+        with self.assertRaises(worker.Stop):
+            job.finish()
+
     def test_space_is_shared_with_the_other_downloads(self):
         mib = worker.MIB
         other = os.path.join(self.folder, "other.safetensors")
@@ -608,7 +632,8 @@ class Drive(Base):
         self.assertNotIn("others", shown)
 
     def test_name_taken_meanwhile(self):
-        for content in (b"someone's model", b""):  # also a copy that has only just begun
+        """The other file is left alone and the finished download is kept, also over a restart, until that file is moved."""
+        for content in (b"someone's model", b"same", b""):  # also one of the same size, and a placeholder
             self.interrupted()
             os.unlink(self.final)
             job = self.job()
@@ -617,11 +642,34 @@ class Drive(Base):
                 f.write(content)
             with self.assertRaises(worker.Stop) as caught:
                 job.finish()
+            self.assertIn("The download is kept", str(caught.exception))
             job.close(caught.exception.keep)
             with open(self.final, "rb") as f:
                 self.assertEqual(f.read(), content)
+            self.assertEqual(sorted(os.listdir(self.folder)), ["x.safetensors", "x.safetensors.dlpart", "x.safetensors.dlpart.json"])
+            self.assertEqual([j["status"] for j in manager.Manager().jobs.values()], ["paused"], content)
+            if os.path.exists(self.final):  # a placeholder of 0 bytes is taken for our own unfinished naming and goes
+                os.unlink(self.final)
+            job = self.job()
+            job.open_partial()
+            job.finish()
+            with open(self.final, "rb") as f:
+                self.assertEqual(f.read(), b"data")
             self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
             os.unlink(self.final)
+
+    def test_our_own_finished_file_is_tidied_after_a_restart(self):
+        """Stopped between naming the finished file and removing the partial one: nothing is restored."""
+        self.interrupted()
+        os.unlink(self.final)
+        os.link(self.final + worker.PART, self.final)  # the same file under both names
+        self.assertEqual(manager.Manager().jobs, {})
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
+        os.unlink(self.final + worker.META) if os.path.exists(self.final + worker.META) else None
+        self.interrupted()
+        os.replace(self.final + worker.PART, self.final)  # a drive without hard links: renamed into place
+        self.assertEqual(manager.Manager().jobs, {})
+        self.assertEqual(os.listdir(self.folder), ["x.safetensors"])
 
 
 class WrongAnswers(Base):
@@ -866,6 +914,124 @@ class WrongAnswers(Base):
             self.assertEqual(asyncio.run(go()), worker.CHANGED)
         self.assertEqual(os.listdir(self.folder), [])
 
+    def test_two_whole_file_answers_count_only_with_a_fresh_look_between(self):
+        """Another piece renewed the link just before the first odd answer: that earlier look does not count."""
+        data, mid, log, held = os.urandom(4 * worker.MIB), 2 * worker.MIB, [], asyncio.Event()
+        self.swap("SPLIT_FROM", 1)
+        self.swap("MAX_PIECES", 2)
+        odd = [2]
+
+        async def answer(request):
+            r = request.headers.get("Range")
+            if r == "bytes=0-0":
+                log.append("look")
+                if log.count("look") == 2:  # the renewal after the expired link
+                    held.set()
+                return web.Response(status=206, body=data[:1], headers={"ETag": '"v1"', "Content-Range": f"bytes 0-0/{len(data)}"})
+            if r is None:
+                log.append("whole file")
+                return web.Response(body=data, headers={"ETag": '"v1"'})
+            a, b = map(int, r[6:].split("-"))
+            if a == 0 and "expired" not in log:
+                log.append("expired")
+                return web.Response(status=403)
+            if a >= mid and odd[0] > 0:
+                await held.wait()  # answered only after that renewal
+                odd[0] -= 1
+                log.append("odd")
+                reply = web.StreamResponse(status=200, headers={"ETag": '"v1"'})
+                reply.enable_chunked_encoding()
+                await reply.prepare(request)
+                await reply.write(data)
+                return reply
+            log.append("part")
+            return web.Response(status=206, body=data[a:b + 1], headers={"ETag": '"v1"', "Content-Range": f"bytes {a}-{b}/{len(data)}"})
+
+        async def go():
+            runner = await self.serve(x=answer)
+            try:
+                await self.download().run()
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            asyncio.run(go())
+        with open(self.final, "rb") as f:
+            self.assertEqual(f.read(), data)
+        first, second = [i for i, what in enumerate(log) if what == "odd"]
+        self.assertIn("look", log[first:second], log)  # a fresh look between the two odd answers
+
+    def test_a_wrong_count_never_stays_in_the_progress_file(self):
+        """A save while a too-long answer was coming in holds bytes that turn out not to count."""
+        self.data = data = os.urandom(4 * worker.MIB)  # what the one-byte check reports, too
+        holder, seen = [], []
+        self.swap("SPLIT_FROM", len(data) + 1)
+
+        async def answer(request):
+            if probe := self.probe_or(request):
+                return probe
+            if len(self.asked) > 2:  # the try after the wrong answer: what does the progress file say now?
+                seen.append(sum(p["done"] for p in worker.read_meta(self.final)["pieces"]))
+                return web.Response(status=503)
+            a, b = map(int, request.headers["Range"][6:].split("-"))
+            reply = web.StreamResponse(status=206, headers={"ETag": '"v1"', "Content-Range": f"bytes {a}-{b}/{len(data)}"})
+            reply.enable_chunked_encoding()
+            await reply.prepare(request)
+            await reply.write(os.urandom(3 * worker.MIB))
+            await pause(0.3)
+            holder[0].save()  # the regular save, while the answer is still coming in
+            await reply.write(os.urandom(2 * worker.MIB))  # and then too much
+            return reply
+
+        async def go():
+            runner = await self.serve(x=answer)
+            holder.append(self.download())
+            try:
+                await holder[0].run()
+            except worker.Stop as e:
+                holder[0].close(e.keep)
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            asyncio.run(go())
+        self.assertEqual(seen[0], 0)  # not the 2 MiB or more of the wrong answer
+
+    def test_an_odd_answer_to_the_fresh_look_is_tried_again(self):
+        """The fresh look after an odd answer gets one without a size: try again, keep the progress."""
+        looks = []
+        data, half = os.urandom(4 * worker.MIB), 2 * worker.MIB
+        self.swap("SPLIT_FROM", len(data) + 1)
+        real = iter(["whole"])
+
+        async def answer(request):
+            r = request.headers.get("Range")
+            self.asked.append(r)
+            if r == "bytes=0-0":
+                looks.append(1)
+                if len(looks) == 2:  # no size: "the site did not say how big the file is"
+                    return await Site_without_size(request, data)
+                return web.Response(status=206, body=data[:1], headers={"ETag": '"v1"', "Content-Range": f"bytes 0-0/{len(data)}"})
+            a, b = map(int, r[6:].split("-"))
+            if next(real, "part") == "whole":
+                return await Site_without_size(request, data)
+            return web.Response(status=206, body=data[a:b + 1], headers={"ETag": '"v1"', "Content-Range": f"bytes {a}-{b}/{len(data)}"})
+
+        async def go():
+            runner = await self.serve(x=answer)
+            with open(self.final + worker.PART, "wb") as f:
+                f.write(data[:half] + bytes(len(data) - half))
+            worker.write_meta(self.final, {"id": "1", "url": self.address, "filename": "x.safetensors", "directory": "checkpoints",
+                                           "total": len(data), "etag": '"v1"', "sha": None,
+                                           "pieces": [{"start": 0, "end": len(data) - 1, "done": half}]})
+            try:
+                await self.download().run()
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            asyncio.run(go())
+        with open(self.final, "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertNotIn(None, self.asked)  # never started over
+
     def test_a_drive_problem_is_not_hidden_by_a_busy_site(self):
         async def answer(request):
             return self.probe_or(request) or web.Response(status=503)
@@ -911,6 +1077,16 @@ class Leftovers(Base):
             job.open_partial()
             self.assertEqual(job.received(), 0, meta)
             job.close(keep=False)
+
+
+    def test_a_partial_download_with_unreadable_progress_is_removed(self):
+        """It could never be resumed or cancelled, and would only take space."""
+        self.interrupted()
+        os.unlink(self.final)
+        meta = worker.read_meta(self.final)
+        worker.write_meta(self.final, {**meta, "pieces": [{"start": 0, "end": 3, "done": 9}]})
+        self.assertEqual(manager.Manager().jobs, {})
+        self.assertEqual(os.listdir(self.folder), [])
 
 
 class Folders(Base):
