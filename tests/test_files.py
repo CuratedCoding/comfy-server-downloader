@@ -767,6 +767,105 @@ class WrongAnswers(Base):
         self.resume_half(["whole", "half a part", "expired", "whole"])
         self.assertEqual(self.asked.count("bytes=0-0"), 4)  # the start, and a fresh look after each odd answer
 
+    def ends_badly(self, data, times, hang=False):
+        """A site that sends every byte asked for, then breaks the answer off (`times` times) or never ends it."""
+        async def answer(request):
+            if probe := self.probe_or(request):
+                return probe
+            a, b = map(int, request.headers["Range"][6:].split("-"))
+            reply = web.StreamResponse(status=206, headers={"ETag": '"v1"', "Content-Range": f"bytes {a}-{b}/{len(data)}"})
+            reply.enable_chunked_encoding()  # so the end of the answer is a mark of its own
+            await reply.prepare(request)
+            await reply.write(data[a:b + 1])
+            if hang:
+                await pause(30)
+            if times[0] > 0:
+                times[0] -= 1
+                await pause(0.05)
+                request.transport.close()  # every byte is there, but the answer never ended properly
+            return reply
+        return answer
+
+    def test_an_answer_that_breaks_off_at_the_very_end_is_asked_again(self):
+        """2 MiB: the block that completes the part is written the moment its last byte arrives."""
+        self.assertEqual(self.outcome(self.ends_badly(self.data, [1])), "saved the file")
+        self.assertEqual(len(self.asked), 3)  # the check, the broken answer, and the end asked for again
+        self.asked.clear()
+        os.unlink(self.final)
+        got = self.outcome(self.ends_badly(self.data, [99]))
+        self.assertNotIn("saved", got)
+        self.assertFalse(os.path.exists(self.final))
+
+    def test_a_pause_while_the_answer_has_not_ended_does_not_count_it_done(self):
+        data = self.data
+
+        async def go():
+            runner = await self.serve(x=self.ends_badly(data, [0], hang=True))
+            job = self.download()
+            work = asyncio.create_task(job.run())
+            await pause(1.5)  # every byte has arrived; the answer is still open
+            job.stopping = True
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            job.close(keep=True)
+            await runner.cleanup()
+        asyncio.run(go())
+        meta = worker.read_meta(self.final)
+        self.assertLess(sum(p["done"] for p in meta["pieces"]), len(data))  # Resume asks for the end again
+
+    def test_a_drive_problem_found_during_the_last_try_is_the_message(self):
+        holder = []
+
+        async def answer(request):
+            if probe := self.probe_or(request):
+                return probe
+            if len(self.asked) == 1 + worker.MAX_TRIES:  # the last try: the disk check finds the problem meanwhile
+                holder[0].trouble = worker.Stop("The drive is almost full. Free up some space, then click Download again.")
+            return web.Response(status=503)
+
+        async def go():
+            runner = await self.serve(x=answer)
+            holder.append(self.download())
+            try:
+                await holder[0].run()
+                return "saved"
+            except worker.Stop as e:
+                holder[0].close(e.keep)
+                return str(e)
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            got = asyncio.run(go())
+        self.assertEqual(got, "The drive is almost full. Free up some space, then click Download again.")
+        self.assertEqual(len(self.asked), 1 + worker.MAX_TRIES)
+
+    def test_a_changed_file_is_removed_even_on_a_full_drive(self):
+        """Keeping a part of a file that changed only takes space; the drive problem does not save it."""
+        holder = []
+
+        async def answer(request):
+            if probe := self.probe_or(request):
+                return probe
+            holder[0].trouble = worker.Stop("The drive is almost full. Free up some space, then click Download again.")
+            a, b = map(int, request.headers["Range"][6:].split("-"))
+            return web.Response(status=206, body=self.data[a:b + 1],
+                                headers={"ETag": '"v2"', "Content-Range": f"bytes {a}-{b}/{len(self.data)}"})
+
+        async def go():
+            runner = await self.serve(x=answer)
+            holder.append(self.download())
+            try:
+                await holder[0].run()
+                return "saved"
+            except worker.Stop as e:
+                holder[0].close(e.keep)
+                return str(e)
+            finally:
+                await runner.cleanup()
+        with self.swap_sleep:
+            self.assertEqual(asyncio.run(go()), worker.CHANGED)
+        self.assertEqual(os.listdir(self.folder), [])
+
     def test_a_drive_problem_is_not_hidden_by_a_busy_site(self):
         async def answer(request):
             return self.probe_or(request) or web.Response(status=503)

@@ -511,10 +511,12 @@ class Download:
                 if p["start"] + p["done"] + len(buf) > last + 1:
                     p["done"] = began  # nothing of a wrong answer counts, also what was already written
                     raise Retry("The site sent more data than expected.")
-                if len(buf) >= 2 * MIB:
+                # The block that completes the part waits until the answer has ended cleanly: an answer that
+                # breaks off at the very end (or a pause right then) must not leave the part counted as done.
+                if len(buf) >= 2 * MIB and p["start"] + p["done"] + len(buf) <= last:
                     await self.put(p, bytes(buf))
                     buf.clear()
-            if buf:
+            if buf:  # the answer ended cleanly
                 await self.put(p, bytes(buf))
         if p["start"] + p["done"] != last + 1:
             raise Retry("The connection closed early.")
@@ -549,6 +551,8 @@ class Download:
                 error = e
             except OSError as e:
                 raise Stop(f"Could not write the file: {e.strerror or e}")
+            if self.trouble:  # found while this request was going: it, not the site's answer, is the reason to stop
+                raise self.trouble
             if self.where["ranges"] and p["done"] > before:
                 fails = 0
             fails += 1
@@ -617,6 +621,9 @@ class Download:
         except BaseExceptionGroup as many:
             if self.stopping:  # a pause or cancel came in at the same moment
                 raise asyncio.CancelledError from None
+            useless = [e for e in many.exceptions if isinstance(e, Stop) and not e.keep]  # e.g. the file changed
+            if self.trouble and not useless:  # a drive problem is the real reason, whichever piece stopped first
+                raise self.trouble from None
             for e in many.exceptions:
                 if not isinstance(e, OnlyWhole):
                     raise e from None
